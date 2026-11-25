@@ -150,3 +150,8 @@ func requireOrgMember(next http.Handler) http.Handler {
    })
 }
 ```
+
+## Related modules
+
+- [`http/middleware/realip`](../realip) — resolves the real client address
+  behind a proxy (`Trust` / `MustTrust` / `PeerIP`). Independently versioned.
