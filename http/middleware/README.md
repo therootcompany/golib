@@ -1,15 +1,15 @@
 # http/middleware
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/therootcompany/golib/http/middleware.svg)](https://pkg.go.dev/github.com/therootcompany/golib/http/middleware)
+[![Go Reference](https://pkg.go.dev/badge/github.com/therootcompany/golib/http/middleware/v2.svg)](https://pkg.go.dev/github.com/therootcompany/golib/http/middleware/v2)
 
 A simple zero-cost middleware handler for Go's native `net/http` `ServeMux`. \
-(only 50 lines long, using only `net/http` and `slices`)
+(about 100 lines, using only `net/http` and `slices`)
 
 Turns tedious this:
 
 ```go
 mux.Handle("GET /api/version", logRequests(timeRequests(http.HandlerFunc(getVersion))))
-mux.Handle("GET /api/data", logRequests(timeRequests(requireAuth(requireAdmin(http.HandlerFunc(getData))))))
+mux.Handle("GET /api/data", logRequests(timeRequests(requireAuth(requireOrgMember(http.HandlerFunc(getData))))))
 ```
 
 Into organizable this:
@@ -18,7 +18,7 @@ Into organizable this:
 mw := middleware.WithMux(mux, logRequests, timeRequests)
 mw.HandleFunc("GET /api/version", getVersion)
 
-authMW := mw.With(requireAuth, requireAdmin)
+authMW := mw.With(requireAuth, requireOrgMember)
 authMW.HandleFunc("GET /api/data", getData)
 ```
 
@@ -28,14 +28,14 @@ Using stdlib this:
 type Middleware func(http.Handler) http.Handler
 ```
 
-**Zero-cost** because each invocation of `mv.Handle(handler)` composes the function calls _exactly_ the same way as when done manually. \
+**Zero-cost** because each invocation of `mw.Handle(handler)` composes the function calls _exactly_ the same way as when done manually. \
 (the setup is done during route initialization and has no additional impact on requests)
 
 ## Usage
 
-- Create with `middleware.New(middlewares...)`
-- Extend with `mw.Use(midlewares...)` (copies and appends)
-- Apply with `specific.Handle(handler)`
+- Create with `middleware.WithMux(mux, middlewares...)`
+- Extend with `mw.With(middlewares...)` (copies and appends)
+- Apply with `specific.Handle(pattern, handler)`
 
 ```go
 package main
@@ -43,18 +43,18 @@ package main
 import (
    "net/http"
 
-   "github.com/therootcompany/golib/middleware"
+   "github.com/therootcompany/golib/http/middleware/v2"
 )
 
 func main() {
    mux := http.NewServeMux()
 
    mw := middleware.WithMux(mux, recoverPanics, logRequests, basicAuth)
-   mux.HandleFunc("GET /api/data", getData)
-   mux.HandleFunc("POST /api/data", postData)
+   mw.HandleFunc("GET /api/data", getData)
+   mw.HandleFunc("POST /api/data", postData)
 
-   adminMW := mw.Use(requireAdmin)
-   adminMW.HandleFunc("DELETE /api/data", deleteData)
+   memberMW := mw.With(requireOrgMember)
+   memberMW.HandleFunc("DELETE /api/data", deleteData)
 
    http.ListenAndServe(":8080", mux)
 }
@@ -72,7 +72,7 @@ type Middleware func(http.Handler) http.Handler
 
 ```go
 func recoverPanics(next http.Handler) http.Handler {
-    return func(w http.ResponseWriter, r *http.Request) {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
         defer func() {
             if _err := recover(); _err != nil {
                 err, ok := _err.(error)
@@ -85,7 +85,7 @@ func recoverPanics(next http.Handler) http.Handler {
         }()
 
         next.ServeHTTP(w, r)
-    }
+    })
 }
 ```
 
@@ -93,12 +93,12 @@ func recoverPanics(next http.Handler) http.Handler {
 
 ```go
 func logRequests(next http.Handler) http.Handler {
-   return func(w http.ResponseWriter, r *http.Request) {
+   return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 
       start := time.Now()
       next.ServeHTTP(w, r)
       log.Printf("%s %s %v", r.Method, r.URL.Path, time.Since(start))
-   }
+   })
 }
 ```
 
@@ -113,7 +113,7 @@ var creds = envauth.BasicCredentials{
 }
 
 func basicAuth(next http.Handler) http.Handler {
-   return func(w http.ResponseWriter, r *http.Request) {
+   return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 
       user, pass, _ := r.BasicAuth()
       if err := creds.Verify(user, pass); err != nil {
@@ -122,24 +122,31 @@ func basicAuth(next http.Handler) http.Handler {
       }
 
       next.ServeHTTP(w, r)
-   }
+   })
 }
 ```
 
-#### Example: Admin role checker
+#### Example: Org member checker
 
 ```go
-func requireAdmin(next http.Handler) http.Handler {
-   return func(w http.ResponseWriter, r *http.Request) {
+import (
+   "net/http"
+   "strings"
 
-      // Assume JWT in context with roles
-      jws := r.Context().Value("jwt").(jwt.JWS)
-      if !slices.Contains(jws.Claims.Roles, "admin") {
-         http.Error(w, "Forbidden: Admin access required", http.StatusForbidden)
+   "github.com/therootcompany/golib/auth/jwt"
+)
+
+func requireOrgMember(next http.Handler) http.Handler {
+   return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+      // Assume JWT in context with the standard claims
+      claims, ok := r.Context().Value("jwt").(jwt.StandardClaims)
+      if !ok || !strings.HasSuffix(claims.Email, "@example.com") {
+         http.Error(w, "Forbidden", http.StatusForbidden)
          return
       }
 
       next.ServeHTTP(w, r)
-   }
+   })
 }
 ```
