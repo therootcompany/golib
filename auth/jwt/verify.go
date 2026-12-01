@@ -56,7 +56,10 @@ func NewVerifier(keys []PublicKey) (*Verifier, error) {
 		index int
 	}
 	seen := make(map[string][]seenEntry, len(keys))
-	for _, k := range keys {
+	for i, k := range keys {
+		if err := checkPublicKeySize(k.Key); err != nil {
+			return nil, fmt.Errorf("NewVerifier: key[%d] kid %q: %w", i, k.KID, err)
+		}
 		entries := seen[k.KID]
 		dup := false
 		for _, e := range entries {
@@ -111,7 +114,10 @@ func (v *Verifier) PublicKeys() []PublicKey {
 // Use [Verifier.VerifyJWT] to decode and verify in one step.
 func (v *Verifier) Verify(jws VerifiableJWT) error {
 	h := jws.GetHeader()
-	signingInput := signingInputBytes(jws.GetProtected(), jws.GetPayload())
+	signingInput, err := signingInputBytes(jws.GetProtected(), jws.GetPayload())
+	if err != nil {
+		return err
+	}
 	sig := jws.GetSignature()
 
 	// Build the candidate key list: all keys with a matching KID, or all
@@ -178,6 +184,12 @@ func verifyOneKey(h RFCHeader, key CryptoPublicKey, signingInput, sig []byte) er
 		k, ok := key.(*rsa.PublicKey)
 		if !ok {
 			return fmt.Errorf("kid %q alg %q: key type %T: %w", kid, h.Alg, key, ErrAlgConflict)
+		}
+		// crypto/rsa rejects a signature of the wrong width too, but only as a
+		// generic "verification error". Naming the width here is the reason for
+		// the check: a truncated or padded signature says what is wrong with it.
+		if len(sig) != k.Size() {
+			return fmt.Errorf("kid %q alg %q: sig len %d, want %d: %w", kid, h.Alg, len(sig), k.Size(), ErrSignatureInvalid)
 		}
 		digest, err := digestFor(crypto.SHA256, signingInput)
 		if err != nil {

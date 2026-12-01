@@ -38,9 +38,10 @@ var (
 	ErrEmptyKeySet = errors.New("empty key set")
 )
 
-// maxResponseBody is the maximum JWKS response body size (1 MiB).
-// A realistic JWKS with dozens of keys is well under 100 KiB.
-const maxResponseBody = 1 << 20
+// maxResponseBody is how much of a JWKS response keyfetch will read: without a
+// cap, io.ReadAll buffers whatever the server streams. It matches jwt's JWK Set
+// ceiling.
+const maxResponseBody = 512 << 10
 
 // Default cache policy values, used when the corresponding [KeyFetcher]
 // field is zero.
@@ -104,7 +105,8 @@ func fetchRaw(ctx context.Context, url string, client *http.Client, p cachePolic
 		return nil, nil, fmt.Errorf("fetch %q: read body: %w: %w", url, ErrFetchFailed, err)
 	}
 	if len(body) > maxResponseBody {
-		return nil, nil, fmt.Errorf("fetch %q: response exceeds %d byte limit: %w", url, maxResponseBody, ErrFetchFailed)
+		return nil, nil, fmt.Errorf("fetch %q: response is %d bytes, max %d bytes: %w",
+			url, len(body), maxResponseBody, ErrFetchFailed)
 	}
 
 	expiry, stale := cacheTimings(now, resp, p)
@@ -167,8 +169,7 @@ func cacheTimings(now time.Time, resp *http.Response, p cachePolicy) (expiry, st
 
 // FetchURL retrieves and parses a JWKS document from the given JWKS endpoint URL.
 //
-// The response body is limited to 1 MiB. If client is nil, a default client
-// with a 30s timeout is used.
+// If client is nil, a default client with a 30s timeout is used.
 //
 // The returned [*http.Response] has its Body already consumed and closed.
 // Headers such as ETag, Last-Modified, and Cache-Control remain accessible

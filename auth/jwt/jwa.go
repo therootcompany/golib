@@ -51,8 +51,10 @@ func ecInfoForAlg(curve elliptic.Curve, expectedAlg string) (curveInfo, error) {
 	return ci, nil
 }
 
-// ecInfo returns the curveInfo for the given elliptic curve.
 func ecInfo(curve elliptic.Curve) (curveInfo, error) {
+	if curve == nil {
+		return curveInfo{}, fmt.Errorf("EC curve missing: %w", ErrUnsupportedCurve)
+	}
 	switch curve {
 	case elliptic.P256():
 		return p256, nil
@@ -61,7 +63,11 @@ func ecInfo(curve elliptic.Curve) (curveInfo, error) {
 	case elliptic.P521():
 		return p521, nil
 	default:
-		return curveInfo{}, fmt.Errorf("EC curve %s: %w", curve.Params().Name, ErrUnsupportedCurve)
+		name := "unknown"
+		if p := curve.Params(); p != nil {
+			name = p.Name
+		}
+		return curveInfo{}, fmt.Errorf("EC curve %s: %w", name, ErrUnsupportedCurve)
 	}
 }
 
@@ -107,13 +113,19 @@ func signingParams(s crypto.Signer) (alg string, hash crypto.Hash, ecKeySize int
 	}
 }
 
-// signingInputBytes builds the protected.payload byte slice used as the signing input.
-func signingInputBytes(protected, payload []byte) []byte {
-	out := make([]byte, 0, len(protected)+1+len(payload))
+// signingInputBytes builds the protected.payload signing input. A RawJWT
+// assembled in code bypasses the DecodeRaw caps, so the input is bounded here
+// against maxTokenBytes.
+func signingInputBytes(protected, payload []byte) ([]byte, error) {
+	input := len(protected) + len(payload)
+	if input > maxSigningInputBytes() {
+		return nil, tooLarge(ErrMalformedToken, "signing input", input, maxSigningInputBytes(), "bytes")
+	}
+	out := make([]byte, 0, input+1)
 	out = append(out, protected...)
 	out = append(out, '.')
 	out = append(out, payload...)
-	return out
+	return out, nil
 }
 
 // digestFor hashes data with the given crypto.Hash.
@@ -128,6 +140,9 @@ func digestFor(h crypto.Hash, data []byte) ([]byte, error) {
 
 // ecdsaDERToP1363 converts an ASN.1 DER-encoded ECDSA signature to
 // the fixed-width IEEE P1363 format used by JWS.
+//
+// The DER is capped upstream - DecodeRaw, RawJWT.UnmarshalJSON, and
+// signingInputBytes - so asn1 cannot walk an arbitrarily large blob.
 func ecdsaDERToP1363(der []byte, keySize int) ([]byte, error) {
 	var sig struct{ R, S *big.Int }
 	rest, err := asn1.Unmarshal(der, &sig)
