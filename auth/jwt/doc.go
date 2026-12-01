@@ -162,4 +162,18 @@
 //   - HS256  => HMAC + SHA-256, RFC 2104
 //   - HS384  => HMAC + SHA-384
 //   - HS512  => HMAC + SHA-512
+//
+// # Size limits
+//
+// Every key and token is bounded by the constants in limits.go: RSA moduli
+// from 1024 to 4096 bits, HMAC secrets from 16 to 4096 bytes, compact tokens
+// to 1 MiB, a JWK Set to 1024 keys and 1 MiB, and a PEM or DER file holding a
+// single key to 16 KiB. The bounds are global - there is no per-Signer or
+// per-Verifier override - and they apply at every entry point, including keys
+// assembled in code.
+//
+// The reason is cost: RSA operations scale with the modulus, so a 1 Mbit key
+// turns one verification into nine seconds. A key missing the pieces the crypto
+// needs - nil curve, no point, nil modulus - returns ErrMissingKeyData instead
+// of panicking.
 package jwt
