@@ -162,4 +162,19 @@
 //   - HS256  => HMAC + SHA-256, RFC 2104
 //   - HS384  => HMAC + SHA-384
 //   - HS512  => HMAC + SHA-512
+//
+// # Size limits
+//
+// Every key and token is bounded, at every entry point, including keys
+// assembled in code:
+//
+//   - RSA modulus: 1024 bits to MaxRSAModulusBits (4096 by default)
+//   - HMAC secret: 16 to 4096 bytes
+//   - compact token: 16 KiB
+//   - JWK Set: 512 keys, 512 KiB
+//   - key file holding one key (PEM or DER): 32 × the modulus width
+//
+// MaxRSAModulusBits may be changed - at startup, before any key is parsed -
+// but due to the cost of larger keys, it's probably better to use a more
+// modern algorithm rather than increase past 4096 bits.
 package jwt
