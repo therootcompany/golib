@@ -308,8 +308,33 @@ type WellKnownJWKs struct {
 	Keys []PublicKey `json:"keys"`
 }
 
-// encode converts a [PublicKey] to its [rawKey] wire representation.
-// Used by [PublicKey.MarshalJSON] and [PublicKey.Thumbprint].
+// UnmarshalJSON decodes a JWK Set (RFC 7517 §5).
+func (w *WellKnownJWKs) UnmarshalJSON(data []byte) error {
+	var doc struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return fmt.Errorf("parse JWK Set: %w", err)
+	}
+	if len(doc.Keys) > MaxJWKSetKeys {
+		return tooLarge(ErrInvalidKey, "JWK Set", len(doc.Keys), MaxJWKSetKeys, "keys")
+	}
+	keys := make([]PublicKey, 0, len(doc.Keys))
+	for i, rawKey := range doc.Keys {
+		var pk PublicKey
+		if err := json.Unmarshal(rawKey, &pk); err != nil {
+			return fmt.Errorf("JWK Set key %d: %w", i, err)
+		}
+		keys = append(keys, pk)
+	}
+	w.Keys = keys
+	return nil
+}
+
+// encode converts a [PublicKey] to its [rawKey] wire representation, used by
+// [PublicKey.MarshalJSON] and [PublicKey.Thumbprint]. PublicKey.Key is
+// exported, so a key assembled in code never went through the entry checks;
+// the fields dereferenced here are checked here.
 func encode(k PublicKey) (rawKey, error) {
 	rk := rawKey{KID: k.KID, Use: k.Use, Alg: k.Alg, KeyOps: k.KeyOps}
 
@@ -318,6 +343,9 @@ func encode(k PublicKey) (rawKey, error) {
 		ci, err := ecInfo(key.Curve)
 		if err != nil {
 			return rawKey{}, err
+		}
+		if key.X == nil || key.Y == nil {
+			return rawKey{}, fmt.Errorf("encode EC key %s: missing x or y: %w", ci.Crv, ErrMissingKeyData)
 		}
 		b, err := key.Bytes() // uncompressed: 0x04 || X || Y
 		if err != nil {
@@ -330,6 +358,9 @@ func encode(k PublicKey) (rawKey, error) {
 		return rk, nil
 
 	case *rsa.PublicKey:
+		if key.N == nil {
+			return rawKey{}, fmt.Errorf("encode RSA key: %w", ErrMissingKeyData)
+		}
 		eInt := big.NewInt(int64(key.E))
 		rk.Kty = "RSA"
 		rk.N = base64.RawURLEncoding.EncodeToString(key.N.Bytes())
@@ -401,6 +432,9 @@ func FromPublicKey(pub crypto.PublicKey) (*PublicKey, error) {
 	if !ok {
 		return nil, fmt.Errorf("%T: %w", pub, ErrUnsupportedKeyType)
 	}
+	if err := checkPublicKeySize(pub); err != nil {
+		return nil, err
+	}
 
 	pk := &PublicKey{Key: cpk}
 
@@ -437,6 +471,9 @@ func FromPublicKey(pub crypto.PublicKey) (*PublicKey, error) {
 // RFC 7638 JWK Thumbprint. For standalone use, call [PrivateKey.Thumbprint]
 // and set KID manually.
 func FromPrivateKey(signer crypto.Signer, kid string) (*PrivateKey, error) {
+	if err := checkPrivateKeySize(signer); err != nil {
+		return nil, err
+	}
 	alg, _, _, err := signingParams(signer)
 	if err != nil {
 		return nil, err
@@ -448,7 +485,7 @@ func FromPrivateKey(signer crypto.Signer, kid string) (*PrivateKey, error) {
 // If the JWK has no "kid" field, the KID is auto-computed via [PublicKey.Thumbprint].
 //
 // Supported key types:
-//   - "RSA" - minimum 1024-bit (RS256)
+//   - "RSA" - 1024 to 4096 bits
 //   - "EC"  - P-256, P-384, P-521 (ES256, ES384, ES512)
 //   - "OKP" - Ed25519 crv (EdDSA, RFC 8037) https://www.rfc-editor.org/rfc/rfc8037.html
 func decodeOne(kj rawKey) (*PublicKey, error) {
@@ -524,23 +561,36 @@ func decodePrivate(kj rawKey) (*PrivateKey, error) {
 		if err != nil {
 			return nil, err
 		}
+		if len(dBytes) > MaxRSAModulusBytes {
+			return nil, tooLarge(ErrInvalidKey, "RSA private exponent", len(dBytes)*8, MaxRSAModulusBytes*8, "bits")
+		}
 		priv := &rsa.PrivateKey{
 			PublicKey: *pub,
 			D:         new(big.Int).SetBytes(dBytes),
 		}
+		if priv.D.Cmp(pub.N) >= 0 {
+			return nil, fmt.Errorf("RSA private exponent d is not less than modulus n: %w", ErrInvalidKey)
+		}
 		if kj.P != "" && kj.Q != "" {
-			p, err := decodeB64Field("RSA", kj.KID, "p", kj.P)
+			pBytes, err := decodeB64Field("RSA", kj.KID, "p", kj.P)
 			if err != nil {
 				return nil, err
 			}
-			q, err := decodeB64Field("RSA", kj.KID, "q", kj.Q)
+			qBytes, err := decodeB64Field("RSA", kj.KID, "q", kj.Q)
 			if err != nil {
 				return nil, err
 			}
-			priv.Primes = []*big.Int{
-				new(big.Int).SetBytes(p),
-				new(big.Int).SetBytes(q),
+			if len(pBytes) > MaxRSAPrimeBytes || len(qBytes) > MaxRSAPrimeBytes {
+				return nil, tooLarge(ErrInvalidKey, "RSA prime factor", max(len(pBytes), len(qBytes))*8, MaxRSAPrimeBytes*8, "bits")
 			}
+			p, q := new(big.Int).SetBytes(pBytes), new(big.Int).SetBytes(qBytes)
+			// Check the identity before Precompute(). Validate() catches this
+			// too, but only after Precompute() has already spent seconds on the
+			// modular inverse of a pair of primes that do not multiply to n.
+			if new(big.Int).Mul(p, q).Cmp(pub.N) != 0 {
+				return nil, fmt.Errorf("RSA primes p * q != n: %w", ErrInvalidKey)
+			}
+			priv.Primes = []*big.Int{p, q}
 			priv.Precompute()
 		}
 		if err := priv.Validate(); err != nil {
@@ -603,36 +653,26 @@ func decodeRSA(kj rawKey) (*rsa.PublicKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid n: %w: %w", ErrInvalidKey, err)
 	}
+	// The length check precedes the big.Int arithmetic; see limits.go.
+	if len(n) > MaxRSAModulusBytes {
+		return nil, tooLarge(ErrInvalidKey, "RSA modulus", len(n)*8, MaxRSAModulusBytes*8, "bits")
+	}
 	e, err := base64.RawURLEncoding.DecodeString(kj.E)
 	if err != nil {
 		return nil, fmt.Errorf("invalid e: %w: %w", ErrInvalidKey, err)
 	}
 
 	eInt := new(big.Int).SetBytes(e)
-	if !eInt.IsInt64() {
+	// e must fit in an int; checkPublicKeySize states the range.
+	if eInt.BitLen() > 31 {
 		return nil, fmt.Errorf("RSA exponent too large: %w", ErrInvalidKey)
-	}
-	eVal := eInt.Int64()
-	// Minimum exponent of 3 rejects degenerate keys (e=1 makes RSA trivial).
-	// Cap at MaxInt32 so the value fits in an int on 32-bit platforms.
-	if eVal < 3 {
-		return nil, fmt.Errorf("RSA exponent must be at least 3, got %d: %w", eVal, ErrInvalidKey)
-	}
-	if eVal > 1<<31-1 {
-		return nil, fmt.Errorf("RSA exponent too large for 32-bit platforms: %d: %w", eVal, ErrInvalidKey)
 	}
 
 	key := &rsa.PublicKey{
 		N: new(big.Int).SetBytes(n),
-		E: int(eVal),
+		E: int(eInt.Int64()),
 	}
-	// 1024-bit minimum: lower than the 2048-bit industry recommendation,
-	// but allows real-world compatibility with older keys and is useful
-	// for testing. Production deployments should use 2048+ bits.
-	if key.Size() < 128 { // 1024 bits minimum
-		return nil, fmt.Errorf("%d bits: %w", key.Size()*8, ErrKeyTooSmall)
-	}
-	return key, nil
+	return key, checkPublicKeySize(key)
 }
 
 func decodeEC(kj rawKey) (*ecdsa.PublicKey, error) {
@@ -695,7 +735,9 @@ func ParsePrivateJWK(data []byte) (*PrivateKey, error) {
 // Each key's KID is auto-computed from the RFC 7638 thumbprint if not present.
 func ParseWellKnownJWKs(data []byte) (WellKnownJWKs, error) {
 	var jwks WellKnownJWKs
-	if err := json.Unmarshal(data, &jwks); err != nil {
+	// Call UnmarshalJSON directly: json.Unmarshal(data, &jwks) would scan the
+	// document once to find the value and then UnmarshalJSON would scan it again.
+	if err := jwks.UnmarshalJSON(data); err != nil {
 		return WellKnownJWKs{}, err
 	}
 	return jwks, nil

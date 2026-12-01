@@ -2,11 +2,14 @@ package keyfetch
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -571,4 +574,73 @@ func timesClose(a, b time.Time, tolerance time.Duration) bool {
 		diff = -diff
 	}
 	return diff <= tolerance
+}
+
+// --- size bound tests ---
+
+func oddOfBits(bits int) *big.Int {
+	n := big.NewInt(1).Lsh(big.NewInt(1), uint(bits-1))
+	return n.SetBit(n, 0, 1)
+}
+
+func serveJWKS(doc string) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(doc))
+	}))
+}
+
+func jwkSetOfKeys(n int) string {
+	keys := make([]string, 0, n)
+	for range n {
+		keys = append(keys, fmt.Sprintf(`{"kty":"RSA","kid":"key","e":"AQAB","n":%q}`,
+			base64.RawURLEncoding.EncodeToString(oddOfBits(1024).Bytes())))
+	}
+	return `{"keys":[` + strings.Join(keys, ",") + `]}`
+}
+
+func TestFetchURL_TooManyKeys(t *testing.T) {
+	srv := serveJWKS(jwkSetOfKeys(jwt.MaxJWKSetKeys + 1))
+	defer srv.Close()
+
+	start := time.Now()
+	_, _, err := FetchURL(context.Background(), srv.URL, nil)
+	if !errors.Is(err, jwt.ErrTooLarge) {
+		t.Fatalf("error = %v, want jwt.ErrTooLarge", err)
+	}
+	if !errors.Is(err, ErrFetchFailed) {
+		t.Errorf("error = %v, want it to satisfy ErrFetchFailed", err)
+	}
+	if time.Since(start) > 50*time.Millisecond {
+		t.Errorf("rejected after %s, want a fast rejection", time.Since(start))
+	}
+}
+
+func TestFetchURL_OversizedBody(t *testing.T) {
+	srv := serveJWKS(strings.Repeat("A", jwt.MaxJWKSetBytes+1))
+	defer srv.Close()
+
+	start := time.Now()
+	_, _, err := FetchURL(context.Background(), srv.URL, nil)
+	if !errors.Is(err, ErrFetchFailed) {
+		t.Fatalf("error = %v, want ErrFetchFailed", err)
+	}
+	if time.Since(start) > 50*time.Millisecond {
+		t.Errorf("rejected after %s, want a fast rejection", time.Since(start))
+	}
+}
+
+func TestFetchURL_OversizedRSAKey(t *testing.T) {
+	n := base64.RawURLEncoding.EncodeToString(oddOfBits(8192).Bytes())
+	srv := serveJWKS(`{"keys":[{"kty":"RSA","kid":"big","e":"AQAB","n":"` + n + `"}]}`)
+	defer srv.Close()
+
+	start := time.Now()
+	_, _, err := FetchURL(context.Background(), srv.URL, nil)
+	if !errors.Is(err, jwt.ErrTooLarge) {
+		t.Fatalf("error = %v, want jwt.ErrTooLarge", err)
+	}
+	if time.Since(start) > 50*time.Millisecond {
+		t.Errorf("rejected after %s, want a fast rejection", time.Since(start))
+	}
 }
