@@ -238,7 +238,7 @@ func DecodeRaw(tokenStr string) (*RawJWT, error) {
 		if len(parts) == 1 && parts[0] == "" {
 			parts = nil
 		}
-		return nil, fmt.Errorf("%w: expected 3 segments but got %d", ErrMalformedToken, len(parts))
+		return nil, fmt.Errorf("compact JWS has %d segments, want 3: %w", len(parts), ErrMalformedToken)
 	}
 
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
