@@ -310,7 +310,7 @@ func doGET(ctx context.Context, url string, client *http.Client, prev *asset) (*
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrFetchFailed, err)
+		return nil, fmt.Errorf("GET %q: %w: %w", url, ErrFetchFailed, err)
 	}
 	if prev != nil {
 		if prev.etag != "" {
@@ -322,7 +322,7 @@ func doGET(ctx context.Context, url string, client *http.Client, prev *asset) (*
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrFetchFailed, err)
+		return nil, fmt.Errorf("GET %q: %w: %w", url, ErrFetchFailed, err)
 	}
 	if resp.StatusCode == http.StatusNotModified && prev != nil {
 		return resp, nil

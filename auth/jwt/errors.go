@@ -18,6 +18,16 @@ import (
 // These are the operational errors returned by [Decode], [Verifier.Verify],
 // [Signer.SignJWT], [NewSigner], and related functions. For claim validation
 // errors, see the Err* variables below.
+//
+// Message shape follows the standard library. An instance states the fact and
+// ends with the sentinels it satisfies:
+//
+//	GET https://example.com/.well-known/jwks.json: fetch failed: connection refused
+//
+// A sentinel heads a message only where the line defines a subtype, because
+// there the base sentinel is the head noun:
+//
+//	ErrAfterExp = "invalid claim: exp: token expired"
 var (
 	// Decode errors - returned by [Decode] and [RawJWT.UnmarshalClaims]
 	// when the compact token or its components are malformed.
