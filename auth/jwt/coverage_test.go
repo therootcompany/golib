@@ -665,6 +665,10 @@ func TestCov_ecInfo(t *testing.T) {
 	if !errors.Is(err, ErrUnsupportedCurve) {
 		t.Fatalf("expected ErrUnsupportedCurve, got %v", err)
 	}
+	// nil curve - a zero-value *ecdsa.PublicKey. Errors, never panics.
+	if _, err := ecInfo(nil); !errors.Is(err, ErrUnsupportedCurve) {
+		t.Fatalf("expected ErrUnsupportedCurve for a nil curve, got %v", err)
+	}
 }
 
 func TestCov_ecInfoByCrv(t *testing.T) {
@@ -732,9 +736,15 @@ func TestCov_signingParams(t *testing.T) {
 }
 
 func TestCov_signingInputBytes(t *testing.T) {
-	out := signingInputBytes([]byte("hdr"), []byte("pay"))
+	out, err := signingInputBytes([]byte("hdr"), []byte("pay"))
+	if err != nil {
+		t.Fatalf("signingInputBytes: %v", err)
+	}
 	if string(out) != "hdr.pay" {
 		t.Fatalf("got %q", out)
+	}
+	if _, err := signingInputBytes(make([]byte, MaxTokenBytes), make([]byte, MaxTokenBytes)); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("oversized signing input: error = %v, want ErrTooLarge", err)
 	}
 }
 
@@ -1108,12 +1118,16 @@ func TestCov_decodeRSA_Errors(t *testing.T) {
 		}
 	})
 	t.Run("key_too_small", func(t *testing.T) {
-		// 512-bit key
+		// 512-bit key. ErrKeyTooSmall predates the size taxonomy; a floor
+		// violation satisfies it and, through it, ErrInvalidKey.
 		n := base64.RawURLEncoding.EncodeToString(make([]byte, 64))
 		e := base64.RawURLEncoding.EncodeToString(big.NewInt(65537).Bytes())
 		_, err := decodeRSA(rawKey{Kty: "RSA", N: n, E: e})
 		if !errors.Is(err, ErrKeyTooSmall) {
 			t.Fatalf("expected ErrKeyTooSmall, got %v", err)
+		}
+		if errors.Is(err, ErrTooLarge) {
+			t.Fatalf("a key under the floor must not match ErrTooLarge: %v", err)
 		}
 	})
 }

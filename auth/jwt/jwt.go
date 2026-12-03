@@ -89,11 +89,17 @@ func (raw *RawJWT) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &v); err != nil {
 		return err
 	}
+	if len(v.Protected)+len(v.Payload)+len(v.Signature) > MaxTokenBytes {
+		return tooLarge(ErrMalformedToken, "JWS segments", len(v.Protected)+len(v.Payload)+len(v.Signature), MaxTokenBytes, "bytes")
+	}
 	raw.Protected = []byte(v.Protected)
 	raw.Payload = []byte(v.Payload)
 	sig, err := base64.RawURLEncoding.DecodeString(v.Signature)
 	if err != nil {
 		return fmt.Errorf("signature base64: %w", err)
+	}
+	if len(sig) > MaxSignatureBytes {
+		return tooLarge(ErrMalformedToken, "signature", len(sig), MaxSignatureBytes, "bytes")
 	}
 	raw.Signature = sig
 	return nil
@@ -233,6 +239,9 @@ func (h *RFCHeader) GetRFCHeader() *RFCHeader { return h }
 // with fields beyond alg/kid/typ. Call [RawJWT.UnmarshalHeader] to decode
 // the protected header, or build a full [*JWT] with [Decode] instead.
 func DecodeRaw(tokenStr string) (*RawJWT, error) {
+	if len(tokenStr) > MaxTokenBytes {
+		return nil, tooLarge(ErrMalformedToken, "token", len(tokenStr), MaxTokenBytes, "bytes")
+	}
 	parts := strings.Split(tokenStr, ".")
 	if len(parts) != 3 {
 		if len(parts) == 1 && parts[0] == "" {
@@ -244,6 +253,9 @@ func DecodeRaw(tokenStr string) (*RawJWT, error) {
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
 		return nil, fmt.Errorf("signature base64: %w: %w", ErrSignatureInvalid, err)
+	}
+	if len(sig) > MaxSignatureBytes {
+		return nil, tooLarge(ErrMalformedToken, "signature", len(sig), MaxSignatureBytes, "bytes")
 	}
 
 	return &RawJWT{

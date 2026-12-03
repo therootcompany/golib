@@ -610,6 +610,9 @@ func TestNewSharedSecret_ShortSecret(t *testing.T) {
 	if !errors.Is(err, ErrKeyTooSmall) {
 		t.Errorf("error = %v, want %v", err, ErrKeyTooSmall)
 	}
+	if !errors.Is(err, ErrInvalidKey) {
+		t.Errorf("error = %v, want %v", err, ErrInvalidKey)
+	}
 }
 
 func TestNewSharedSecret_EmptySecret(t *testing.T) {

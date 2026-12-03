@@ -60,14 +60,11 @@ func NewHMACSecret() (*SharedSecret, string, error) {
 // NewSharedSecret creates a SharedSecret from raw bytes with optional
 // public-facing Key ID.
 //
-// Requires at least 16 bytes. For randomly generated secrets, use
-// [NewHMACSecret].
+// Requires at least 16 bytes and at most 4096 bytes (see limits.go). For
+// randomly generated secrets, use [NewHMACSecret].
 func NewSharedSecret(secret []byte, kid string) (*SharedSecret, error) {
-	if len(secret) == 0 {
-		return nil, fmt.Errorf("NewSharedSecret: %w", ErrNoSigningKey)
-	}
-	if len(secret) < 16 {
-		return nil, fmt.Errorf("NewSharedSecret: %w", ErrKeyTooSmall)
+	if err := checkOctetKeySize(secret); err != nil {
+		return nil, fmt.Errorf("NewSharedSecret: %w", err)
 	}
 	return &SharedSecret{secret: secret, KID: kid}, nil
 }
@@ -112,7 +109,7 @@ func (s SharedSecret) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements [json.Unmarshaler], parsing a JWK JSON object
 // with "kty":"oct". The "k" field (base64url-encoded secret) is required
-// and must be non-empty. If KID is empty, it is left unset.
+// and must be between 16 and 4096 bytes. If KID is empty, it is left unset.
 func (s *SharedSecret) UnmarshalJSON(data []byte) error {
 	var raw sharedSecretJSON
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -127,6 +124,9 @@ func (s *SharedSecret) UnmarshalJSON(data []byte) error {
 	secret, err := base64.RawURLEncoding.DecodeString(raw.K)
 	if err != nil {
 		return fmt.Errorf("parse JWK: decode k: %w", err)
+	}
+	if err := checkOctetKeySize(secret); err != nil {
+		return fmt.Errorf("parse JWK: %w", err)
 	}
 	s.secret = secret
 	s.KID = raw.KID
@@ -186,6 +186,9 @@ func NewHMACSigner(alg crypto.Hash, secret *SharedSecret, retired ...*SharedSecr
 	if secret == nil {
 		return nil, fmt.Errorf("NewHMACSigner: %w", ErrNoSigningKey)
 	}
+	if err := checkOctetKeySize(secret.secret); err != nil {
+		return nil, fmt.Errorf("NewHMACSigner: key %q: %w", secret.KID, err)
+	}
 	// Validate algorithm by attempting to create an HMAC hasher.
 	if _, err := hmacSign(alg, secret.secret, nil); err != nil {
 		return nil, fmt.Errorf("NewHMACSigner: key %q: %w", secret.KID, err)
@@ -194,6 +197,9 @@ func NewHMACSigner(alg crypto.Hash, secret *SharedSecret, retired ...*SharedSecr
 	for i, rs := range retired {
 		if rs == nil {
 			return nil, fmt.Errorf("NewHMACSigner: retired[%d]: %w", i, ErrNoSigningKey)
+		}
+		if err := checkOctetKeySize(rs.secret); err != nil {
+			return nil, fmt.Errorf("NewHMACSigner: retired[%d] key %q: %w", i, rs.KID, err)
 		}
 		if _, err := hmacSign(alg, rs.secret, nil); err != nil {
 			return nil, fmt.Errorf("NewHMACSigner: retired[%d] key %q: %w", i, rs.KID, err)
@@ -263,7 +269,10 @@ func (s *HMACSigner) SignJWT(jws SignableJWT) error {
 		return err
 	}
 
-	input := signingInputBytes(jws.GetProtected(), jws.GetPayload())
+	input, err := signingInputBytes(jws.GetProtected(), jws.GetPayload())
+	if err != nil {
+		return err
+	}
 
 	sig, err := hmacSign(s.alg, s.secret.secret, input)
 	if err != nil {
@@ -313,7 +322,10 @@ func (s *HMACSigner) SignRaw(hdr Header, payload []byte) (*RawJWT, error) {
 		payloadB64 = base64.RawURLEncoding.EncodeToString(payload)
 	}
 
-	input := signingInputBytes([]byte(protectedB64), []byte(payloadB64))
+	input, err := signingInputBytes([]byte(protectedB64), []byte(payloadB64))
+	if err != nil {
+		return nil, err
+	}
 
 	sig, err := hmacSign(s.alg, s.secret.secret, input)
 	if err != nil {
@@ -401,6 +413,9 @@ func NewHMACVerifier(alg crypto.Hash, secret *SharedSecret, retired ...*SharedSe
 	if secret == nil {
 		return nil, fmt.Errorf("NewHMACVerifier: %w", ErrNoVerificationKey)
 	}
+	if err := checkOctetKeySize(secret.secret); err != nil {
+		return nil, fmt.Errorf("NewHMACVerifier: key %q: %w", secret.KID, err)
+	}
 	// Validate algorithm by attempting to create an HMAC hasher.
 	if _, err := hmacSign(alg, secret.secret, nil); err != nil {
 		return nil, fmt.Errorf("NewHMACVerifier: key %q: %w", secret.KID, err)
@@ -409,6 +424,9 @@ func NewHMACVerifier(alg crypto.Hash, secret *SharedSecret, retired ...*SharedSe
 	for i, rs := range retired {
 		if rs == nil {
 			return nil, fmt.Errorf("NewHMACVerifier: retired[%d]: %w", i, ErrNoVerificationKey)
+		}
+		if err := checkOctetKeySize(rs.secret); err != nil {
+			return nil, fmt.Errorf("NewHMACVerifier: retired[%d] key %q: %w", i, rs.KID, err)
 		}
 		if _, err := hmacSign(alg, rs.secret, nil); err != nil {
 			return nil, fmt.Errorf("NewHMACVerifier: retired[%d] key %q: %w", i, rs.KID, err)
@@ -445,7 +463,10 @@ func (v *HMACVerifier) Verify(jws VerifiableJWT) error {
 		return fmt.Errorf("key %s vs header %q: %w", v.algorithm(), h.Alg, ErrAlgConflict)
 	}
 
-	signingInput := signingInputBytes(jws.GetProtected(), jws.GetPayload())
+	signingInput, err := signingInputBytes(jws.GetProtected(), jws.GetPayload())
+	if err != nil {
+		return err
+	}
 	sig := jws.GetSignature()
 
 	// Try each secret, matching by KID (empty KID on either side is a match).

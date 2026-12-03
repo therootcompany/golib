@@ -29,6 +29,19 @@ import (
 //
 //	ErrAfterExp = "invalid claim: exp: token expired"
 var (
+	// Size limits. Every refusal of a ceiling in limits.go wraps two sentinels:
+	// the domain one (ErrInvalidKey for key material, ErrMalformedToken for a
+	// token, ErrFetchFailed for a network body) and ErrTooLarge. A caller asks
+	// whichever question it has:
+	//
+	//   errors.Is(err, jwt.ErrInvalidKey)  // was the key unusable?
+	//   errors.Is(err, jwt.ErrTooLarge)    // was it refused because it is big?
+	//
+	// The "what" and "by how much" are in the message; the ceilings themselves
+	// are the constants in limits.go. Floors are not "too large": a key under the
+	// minimum wraps ErrKeyTooSmall and never ErrTooLarge.
+	ErrTooLarge = errors.New("input too large")
+
 	// Decode errors - returned by [Decode] and [RawJWT.UnmarshalClaims]
 	// when the compact token or its components are malformed.
 	ErrMalformedToken = errors.New("malformed token")
@@ -37,17 +50,29 @@ var (
 
 	// Signature and algorithm errors - returned during signing and
 	// verification when the signature, algorithm, or key type is wrong.
-	ErrSignatureInvalid   = errors.New("signature invalid")
-	ErrUnsupportedAlg     = errors.New("unsupported algorithm")
-	ErrAlgConflict        = errors.New("algorithm conflict")
-	ErrUnsupportedKeyType = errors.New("unsupported key type")
-	ErrUnsupportedCurve   = errors.New("unsupported curve")
+	ErrSignatureInvalid = errors.New("signature invalid")
+	ErrUnsupportedAlg   = errors.New("unsupported algorithm")
+	ErrAlgConflict      = errors.New("algorithm conflict")
+
+	// A key of the wrong type or on an unsupported curve is an unusable key, so
+	// these sit under ErrInvalidKey.
+	ErrUnsupportedCurve   = fmt.Errorf("%w: unsupported curve", ErrInvalidKey)
+	ErrUnsupportedKeyType = fmt.Errorf("%w: unsupported key type", ErrInvalidKey)
 
 	// Key errors - returned when key material is invalid or insufficient.
+	// ErrInvalidKey is the base for every key problem, sized or not.
 	ErrInvalidKey        = errors.New("invalid key")
-	ErrKeyTooSmall       = fmt.Errorf("%w: key too small", ErrInvalidKey)
 	ErrMissingKeyData    = fmt.Errorf("%w: missing key data", ErrInvalidKey)
 	ErrUnsupportedFormat = errors.New("unsupported format")
+
+	// ErrKeyTooSmall is the floor sentinel: material below the minimum in
+	// limits.go. It wraps ErrInvalidKey, so both questions are answerable:
+	//
+	//   errors.Is(err, jwt.ErrInvalidKey)   // the key is unusable
+	//   errors.Is(err, jwt.ErrKeyTooSmall)  // it is under the floor
+	//
+	// It never matches ErrTooLarge - a small key is not a big one.
+	ErrKeyTooSmall = fmt.Errorf("%w: key too small", ErrInvalidKey)
 
 	// Verification errors - returned by [Verifier.Verify] and
 	// [Signer.SignJWT] when no key matches the token's kid.
@@ -63,6 +88,8 @@ var (
 )
 
 // Sentinel errors for claim validation.
+//
+// The size limits themselves are the constants in limits.go.
 //
 // [Validator.Validate] returns all failures at once via [errors.Join].
 // Check for specific issues with [errors.Is]:

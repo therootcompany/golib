@@ -16,12 +16,18 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/asn1"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/therootcompany/golib/auth/jwt"
 	"github.com/therootcompany/golib/auth/jwt/keyfile"
@@ -566,5 +572,215 @@ func TestKIDConsistency_PEM_vs_JWK(t *testing.T) {
 
 	if pemKey.KID != jwkKey.KID {
 		t.Errorf("KID mismatch: PEM=%q, JWK=%q", pemKey.KID, jwkKey.KID)
+	}
+}
+
+// pkcs1PublicKey is the ASN.1 shape of a PKCS#1 RSAPublicKey, used to build a
+// key of an arbitrary modulus size without running key generation.
+type pkcs1PublicKey struct {
+	N *big.Int
+	E *big.Int
+}
+
+// pkcs1PrivateKey is the ASN.1 shape of a PKCS#1 RSAPrivateKey.
+type pkcs1PrivateKey struct {
+	Version int
+	N       *big.Int
+	E       *big.Int
+	D       *big.Int
+	P       *big.Int
+	Q       *big.Int
+	DP      *big.Int
+	DQ      *big.Int
+	QInv    *big.Int
+}
+
+func oddOfBits(bits int) *big.Int {
+	n := big.NewInt(1).Lsh(big.NewInt(1), uint(bits-1))
+	return n.SetBit(n, 0, 1)
+}
+
+func TestParsePublicDER_ModulusTooLarge(t *testing.T) {
+	der, err := asn1.Marshal(pkcs1PublicKey{N: oddOfBits(8192), E: big.NewInt(65537)})
+	if err != nil {
+		t.Fatalf("marshal DER: %v", err)
+	}
+	start := time.Now()
+	_, err = keyfile.ParsePublicDER(der)
+	if !errors.Is(err, jwt.ErrTooLarge) {
+		t.Fatalf("error = %v, want jwt.ErrTooLarge", err)
+	}
+	if time.Since(start) > 50*time.Millisecond {
+		t.Errorf("rejected after %s, want a fast rejection", time.Since(start))
+	}
+}
+
+func TestParsePublicPEM_OversizedInput(t *testing.T) {
+	data := make([]byte, jwt.MaxEncodedKeyBytes+1)
+	if _, err := keyfile.ParsePublicPEM(data); !errors.Is(err, jwt.ErrTooLarge) {
+		t.Fatalf("error = %v, want jwt.ErrTooLarge", err)
+	}
+	if _, err := keyfile.ParsePrivateDER(data); !errors.Is(err, jwt.ErrTooLarge) {
+		t.Fatalf("error = %v, want jwt.ErrTooLarge", err)
+	}
+}
+
+func TestLoadPublicPEM_OversizedFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "huge.pem")
+	data := make([]byte, jwt.MaxEncodedKeyBytes+1)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	start := time.Now()
+	_, err := keyfile.LoadPublicPEM(path)
+	if !errors.Is(err, jwt.ErrTooLarge) {
+		t.Fatalf("error = %v, want jwt.ErrTooLarge", err)
+	}
+	// The sentence shape is the stdlib one: the fact first, the sentinels last.
+	if !strings.Contains(err.Error(), " bytes, max ") ||
+		!strings.HasSuffix(err.Error(), "input too large") {
+		t.Errorf("message = %v, want the size fact before the sentinel tail", err)
+	}
+	if time.Since(start) > 50*time.Millisecond {
+		t.Errorf("rejected after %s, want a fast rejection", time.Since(start))
+	}
+}
+
+func TestLoadPublicPEM_InBoundsKey(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "key.pem")
+	block := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PUBLIC KEY",
+		Bytes: mustMarshalPKCS1PublicKey(&priv.PublicKey),
+	})
+	if err := os.WriteFile(path, block, 0600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	pub, err := keyfile.LoadPublicPEM(path)
+	if err != nil {
+		t.Fatalf("LoadPublicPEM: %v", err)
+	}
+	if pub.KID == "" {
+		t.Error("expected an auto-computed KID")
+	}
+}
+
+func mustMarshalPKCS1PublicKey(pub *rsa.PublicKey) []byte {
+	der, err := asn1.Marshal(pkcs1PublicKey{N: pub.N, E: big.NewInt(int64(pub.E))})
+	if err != nil {
+		panic(err)
+	}
+	return der
+}
+
+func jwkSetOfKeys(n int) []byte {
+	keys := make([]string, 0, n)
+	for range n {
+		keys = append(keys, fmt.Sprintf(`{"kty":"RSA","kid":"key","e":"AQAB","n":%q}`,
+			base64.RawURLEncoding.EncodeToString(oddOfBits(1024).Bytes())))
+	}
+	return []byte(`{"keys":[` + strings.Join(keys, ",") + `]}`)
+}
+
+// A JWK Set at the key ceiling is far bigger than a single key file, so it must
+// use jwt.MaxJWKSetBytes rather than jwt.MaxEncodedKeyBytes.
+func TestLoadWellKnownJWKs_AtKeyCeiling(t *testing.T) {
+	doc := jwkSetOfKeys(jwt.MaxJWKSetKeys)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "jwks.json")
+	if err := os.WriteFile(path, doc, 0600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	start := time.Now()
+	jwks, err := keyfile.LoadWellKnownJWKs(path)
+	if err != nil {
+		t.Fatalf("LoadWellKnownJWKs(%d keys, %d bytes): %v", jwt.MaxJWKSetKeys, len(doc), err)
+	}
+	if len(jwks.Keys) != jwt.MaxJWKSetKeys {
+		t.Errorf("key count = %d, want %d", len(jwks.Keys), jwt.MaxJWKSetKeys)
+	}
+	if time.Since(start) > 100*time.Millisecond {
+		t.Errorf("loading a document at the ceiling took %s", time.Since(start))
+	}
+}
+
+func TestLoadWellKnownJWKs_OversizedFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "huge-jwks.json")
+	if err := os.WriteFile(path, make([]byte, jwt.MaxJWKSetBytes+1), 0600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	start := time.Now()
+	_, err := keyfile.LoadWellKnownJWKs(path)
+	if !errors.Is(err, jwt.ErrTooLarge) {
+		t.Fatalf("error = %v, want jwt.ErrTooLarge", err)
+	}
+	if time.Since(start) > 50*time.Millisecond {
+		t.Errorf("rejected after %s, want a fast rejection", time.Since(start))
+	}
+}
+
+func TestParsePublicPEM_ModulusTooLarge(t *testing.T) {
+	der, err := asn1.Marshal(pkcs1PublicKey{N: oddOfBits(8192), E: big.NewInt(65537)})
+	if err != nil {
+		t.Fatalf("marshal DER: %v", err)
+	}
+	block := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: der})
+	start := time.Now()
+	_, err = keyfile.ParsePublicPEM(block)
+	if !errors.Is(err, jwt.ErrTooLarge) {
+		t.Fatalf("error = %v, want jwt.ErrTooLarge", err)
+	}
+	if time.Since(start) > 50*time.Millisecond {
+		t.Errorf("rejected after %s, want a fast rejection", time.Since(start))
+	}
+}
+
+func TestParsePrivatePEM_OversizedKey(t *testing.T) {
+	// A made-up modulus never reaches our bound: x509.ParsePKCS1PrivateKey
+	// validates the key while parsing it ("input overflows the modulus"), so the
+	// key here is made self-consistent - n = p * q, d = e^-1 mod (p-1)(q-1),
+	// dp/dq/qi derived from it. p and q are deliberately far apart because
+	// crypto/rsa also rejects factors that are too close. Go accepts the key, so
+	// jwt.ErrTooLarge is what turns it away.
+	p := oddOfBits(4096)
+	q := new(big.Int).Lsh(big.NewInt(1), 3071)
+	q.SetBit(q, 1, 1)
+	q.SetBit(q, 0, 1)
+	n := new(big.Int).Mul(p, q)
+	e := big.NewInt(65537)
+	phi := new(big.Int).Mul(new(big.Int).Sub(p, big.NewInt(1)), new(big.Int).Sub(q, big.NewInt(1)))
+	d := new(big.Int).ModInverse(e, phi)
+	qInv := new(big.Int).ModInverse(q, p)
+	if d == nil || qInv == nil {
+		t.Skip("fixture factors are not coprime with e")
+	}
+	der, err := asn1.Marshal(pkcs1PrivateKey{
+		Version: 1,
+		N:       n,
+		E:       e,
+		D:       d,
+		P:       p,
+		Q:       q,
+		DP:      new(big.Int).Mod(d, new(big.Int).Sub(p, big.NewInt(1))),
+		DQ:      new(big.Int).Mod(d, new(big.Int).Sub(q, big.NewInt(1))),
+		QInv:    qInv,
+	})
+	if err != nil {
+		t.Fatalf("marshal DER: %v", err)
+	}
+	block := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: der})
+	start := time.Now()
+	_, err = keyfile.ParsePrivatePEM(block)
+	if !errors.Is(err, jwt.ErrTooLarge) {
+		t.Fatalf("error = %v, want jwt.ErrTooLarge", err)
+	}
+	if time.Since(start) > 50*time.Millisecond {
+		t.Errorf("rejected after %s, want a fast rejection", time.Since(start))
 	}
 }
