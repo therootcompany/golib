@@ -565,7 +565,7 @@ type pkcs1PublicKey struct {
 // pin rather than something a caller imports.
 const (
 	keyFileCeiling    = 16 << 10  // one key: 32 * (MaxRSAModulusBits/8) at the default
-	jwkSetKeyCeiling  = 512      // jwt's key-count ceiling
+	jwkSetKeyCeiling  = 512       // jwt's key-count ceiling
 	jwkSetFileCeiling = 512 << 10 // one JWK Set document
 )
 
