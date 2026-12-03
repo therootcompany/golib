@@ -625,6 +625,11 @@ func TestFetchURL_OversizedBody(t *testing.T) {
 	if !errors.Is(err, ErrFetchFailed) {
 		t.Fatalf("error = %v, want ErrFetchFailed", err)
 	}
+	// The sentence shape is the stdlib one: the fact first, the sentinels last.
+	if !strings.Contains(err.Error(), " bytes, max ") ||
+		!strings.HasSuffix(err.Error(), "input too large") {
+		t.Errorf("message = %v, want the size fact before the sentinel tail", err)
+	}
 	if time.Since(start) > 50*time.Millisecond {
 		t.Errorf("rejected after %s, want a fast rejection", time.Since(start))
 	}

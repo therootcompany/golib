@@ -84,8 +84,10 @@ func tooLarge(base error, what string, got, limit int, unit string) error {
 	return fmt.Errorf("%s is %d %s, max %d %s: %w: %w", what, got, unit, limit, unit, base, ErrTooLarge)
 }
 
-// tooSmall names a floor violation. Every floor in limits.go is a key floor, so
-// the chain is ErrKeyTooSmall -> ErrInvalidKey, and never ErrTooLarge.
+// tooSmall names a floor violation. It takes no domain base because every floor
+// in limits.go is a key floor: ErrKeyTooSmall already heads with ErrInvalidKey
+// ("invalid key: key too small"), so passing the domain again would print it
+// twice. The chain is ErrKeyTooSmall -> ErrInvalidKey, and never ErrTooLarge.
 func tooSmall(what string, got, limit int, unit string) error {
 	return fmt.Errorf("%s is %d %s, min %d %s: %w", what, got, unit, limit, unit, ErrKeyTooSmall)
 }
@@ -131,7 +133,7 @@ func checkPublicKeySize(pub crypto.PublicKey) error {
 
 	case ed25519.PublicKey:
 		if len(key) != ed25519.PublicKeySize {
-			return fmt.Errorf("Ed25519 key size %d bytes, want %d: %w",
+			return fmt.Errorf("Ed25519 public key is %d bytes, want %d: %w",
 				len(key), ed25519.PublicKeySize, ErrInvalidKey)
 		}
 		return nil
@@ -153,7 +155,7 @@ func checkPrivateKeySize(signer crypto.Signer) error {
 	// caught from the public side.
 	if priv, ok := signer.(ed25519.PrivateKey); ok {
 		if len(priv) != ed25519.PrivateKeySize {
-			return fmt.Errorf("Ed25519 private key size %d bytes, want %d: %w",
+			return fmt.Errorf("Ed25519 private key is %d bytes, want %d: %w",
 				len(priv), ed25519.PrivateKeySize, ErrInvalidKey)
 		}
 	}

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -664,6 +665,44 @@ func BenchmarkParseWellKnownJWKs(b *testing.B) {
 	for range b.N {
 		if _, err := ParseWellKnownJWKs(doc); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+// TestSizeMessageShape pins the sentence every size refusal uses. The standard
+// library puts the fact first and the wrapped sentinel last; only a subtype
+// definition (ErrAfterExp, ErrMissingKeyData) heads with its base sentinel.
+// Every instance in this package follows the first shape.
+func TestSizeMessageShape(t *testing.T) {
+	// The domain sentinel varies (invalid key, malformed token, fetch failed);
+	// the fact and the tail do not.
+	ceiling := regexp.MustCompile(`^.+ is \d+ \w+, max \d+ \w+: .+ input too large$`)
+	floor := regexp.MustCompile(`^.+ is \d+ \w+, min \d+ \w+: invalid key: key too small$`)
+	cases := []struct {
+		name    string
+		err     error
+		isFloor bool
+	}{
+		{"RSA modulus over the ceiling",
+			firstErr(FromPublicKey(&rsa.PublicKey{N: oddOfBits(8192), E: 65537})), false},
+		{"RSA modulus under the floor",
+			firstErr(FromPublicKey(&rsa.PublicKey{N: oddOfBits(512), E: 65537})), true},
+		{"octet key over the ceiling",
+			firstErr(NewSharedSecret(make([]byte, MaxOctetKeyBytes+1), "big")), false},
+		{"octet key under the floor",
+			firstErr(NewSharedSecret([]byte("short"), "tiny")), true},
+		{"token over the ceiling",
+			firstErr(Decode(strings.Repeat("a", MaxTokenBytes+1))), false},
+		{"JWK Set over the ceiling",
+			firstErr(ParseWellKnownJWKs(jwkSetOfKeys(MaxJWKSetKeys + 1))), false},
+	}
+	for _, c := range cases {
+		want := ceiling
+		if c.isFloor {
+			want = floor
+		}
+		if !want.MatchString(c.err.Error()) {
+			t.Errorf("%s: message = %q, does not match %s", c.name, c.err.Error(), want)
 		}
 	}
 }
