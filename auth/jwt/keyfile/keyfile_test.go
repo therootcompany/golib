@@ -13,7 +13,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/json"
@@ -23,10 +22,44 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/therootcompany/golib/3p/pkctestkeys"
 	"github.com/therootcompany/golib/auth/jwt"
 	"github.com/therootcompany/golib/auth/jwt/keyfile"
 )
 
+// Test keys are the published fixtures from RFC 9500 (the JWT and JWS
+// test suite) and the RFC 9421 Ed25519 example key. They are public by
+// design - never use them for anything real.
+func mustRSAKey(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+	return pkctestkeys.RSA2048()
+}
+
+func mustECKey(t *testing.T, curve elliptic.Curve) *ecdsa.PrivateKey {
+	t.Helper()
+	switch curve {
+	case elliptic.P256():
+		return pkctestkeys.EC256()
+	case elliptic.P384():
+		return pkctestkeys.EC384()
+	case elliptic.P521():
+		return pkctestkeys.EC521()
+	}
+	t.Fatalf("no RFC 9500 fixture for curve %v", curve)
+	return nil
+}
+
+// The RFC 9421 seed varied in its last byte gives distinct keys to
+// multi-key tests without any keygen.
+var edCalls int
+
+func mustEdKey(t *testing.T) ed25519.PrivateKey {
+	t.Helper()
+	seed := pkctestkeys.Ed25519Seed()
+	seed[31] = byte(int(seed[31]) + edCalls)
+	edCalls++
+	return ed25519.NewKeyFromSeed(seed)
+}
 func mustFromPrivateKey(t *testing.T, signer crypto.Signer) *jwt.PrivateKey {
 	t.Helper()
 	pk, err := jwt.FromPrivateKey(signer, "")
@@ -39,10 +72,7 @@ func mustFromPrivateKey(t *testing.T, signer crypto.Signer) *jwt.PrivateKey {
 // --- PEM round-trip tests ---
 
 func TestParsePrivatePEM_Ed25519(t *testing.T) {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := mustEdKey(t)
 
 	der, err := x509.MarshalPKCS8PrivateKey(priv)
 	if err != nil {
@@ -66,10 +96,7 @@ func TestParsePrivatePEM_Ed25519(t *testing.T) {
 }
 
 func TestParsePrivatePEM_ECDSA(t *testing.T) {
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := mustECKey(t, elliptic.P256())
 
 	der, err := x509.MarshalECPrivateKey(priv)
 	if err != nil {
@@ -90,10 +117,7 @@ func TestParsePrivatePEM_ECDSA(t *testing.T) {
 }
 
 func TestParsePrivatePEM_RSA(t *testing.T) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := mustRSAKey(t)
 
 	pemBytes := pem.EncodeToMemory(&pem.Block{
 		Type:  "RSA PRIVATE KEY",
@@ -113,12 +137,9 @@ func TestParsePrivatePEM_RSA(t *testing.T) {
 }
 
 func TestParsePublicPEM(t *testing.T) {
-	_, pub, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pub := mustEdKey(t).Public()
 
-	der, err := x509.MarshalPKIXPublicKey(pub.Public())
+	der, err := x509.MarshalPKIXPublicKey(pub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,10 +175,7 @@ func TestParsePrivatePEM_NoPEMBlock(t *testing.T) {
 // --- DER round-trip tests ---
 
 func TestParsePrivateDER_PKCS8(t *testing.T) {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := mustEdKey(t)
 	der, err := x509.MarshalPKCS8PrivateKey(priv)
 	if err != nil {
 		t.Fatal(err)
@@ -176,10 +194,7 @@ func TestParsePrivateDER_PKCS8(t *testing.T) {
 }
 
 func TestParsePublicDER_SPKI(t *testing.T) {
-	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := mustECKey(t, elliptic.P384())
 	der, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
 	if err != nil {
 		t.Fatal(err)
@@ -207,10 +222,7 @@ func TestParsePrivateDER_InvalidData(t *testing.T) {
 // --- JWK parse wrapper tests ---
 
 func TestParsePublicJWK(t *testing.T) {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := mustEdKey(t)
 	signer := mustFromPrivateKey(t, priv)
 	pub, err := signer.PublicKey()
 	if err != nil {
@@ -234,10 +246,7 @@ func TestParsePublicJWK(t *testing.T) {
 }
 
 func TestParsePrivateJWK(t *testing.T) {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := mustEdKey(t)
 	pk, err := jwt.FromPrivateKey(priv, "test-kid")
 	if err != nil {
 		t.Fatal(err)
@@ -262,10 +271,7 @@ func TestParsePrivateJWK(t *testing.T) {
 // --- Load function tests (file-based) ---
 
 func TestLoadPrivatePEM_FromFile(t *testing.T) {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := mustEdKey(t)
 	der, err := x509.MarshalPKCS8PrivateKey(priv)
 	if err != nil {
 		t.Fatal(err)
@@ -290,10 +296,7 @@ func TestLoadPrivatePEM_FromFile(t *testing.T) {
 }
 
 func TestLoadPublicJWK_FromFile(t *testing.T) {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := mustEdKey(t)
 	signer := mustFromPrivateKey(t, priv)
 	pub, err := signer.PublicKey()
 	if err != nil {
@@ -322,10 +325,7 @@ func TestLoadPublicJWK_FromFile(t *testing.T) {
 
 func TestLoadWellKnownJWKs_SingleJWK(t *testing.T) {
 	// A JWKS with a single key should parse and return one key.
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := mustEdKey(t)
 	pub, err := jwt.FromPublicKey(priv.Public())
 	if err != nil {
 		t.Fatal(err)
@@ -356,28 +356,19 @@ func TestLoadWellKnownJWKs_SingleJWK(t *testing.T) {
 
 func TestLoadWellKnownJWKs_MultipleKeys(t *testing.T) {
 	// A JWKS with multiple keys of different types.
-	_, edPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	edPriv := mustEdKey(t)
 	edPub, err := jwt.FromPublicKey(edPriv.Public())
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ecPriv := mustECKey(t, elliptic.P256())
 	ecPub, err := jwt.FromPublicKey(&ecPriv.PublicKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	rsaPriv := mustRSAKey(t)
 	rsaPub, err := jwt.FromPublicKey(&rsaPriv.PublicKey)
 	if err != nil {
 		t.Fatal(err)
@@ -413,11 +404,8 @@ func TestLoadWellKnownJWKs_MultipleKeys(t *testing.T) {
 
 func TestLoadWellKnownJWKs_PEMFile(t *testing.T) {
 	// LoadWellKnownJWKs expects JWKS JSON, so a PEM file should fail.
-	_, pub, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	der, err := x509.MarshalPKIXPublicKey(pub.Public())
+	pub := mustEdKey(t).Public()
+	der, err := x509.MarshalPKIXPublicKey(pub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,10 +447,7 @@ func TestLoadWellKnownJWKs_InvalidContent(t *testing.T) {
 // --- Save round-trip tests ---
 
 func TestSavePublicJWK_RoundTrip(t *testing.T) {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := mustEdKey(t)
 	pub, err := jwt.FromPublicKey(priv.Public())
 	if err != nil {
 		t.Fatal(err)
@@ -492,10 +477,7 @@ func TestSavePublicJWK_RoundTrip(t *testing.T) {
 }
 
 func TestSavePrivateJWK_RoundTrip(t *testing.T) {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := mustEdKey(t)
 	pk, err := jwt.FromPrivateKey(priv, "")
 	if err != nil {
 		t.Fatal(err)
@@ -534,10 +516,7 @@ func TestSavePrivateJWK_RoundTrip(t *testing.T) {
 func TestKIDConsistency_PEM_vs_JWK(t *testing.T) {
 	// Verify that a key loaded from PEM gets the same KID as the same key
 	// loaded from JWK format.
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := mustEdKey(t)
 
 	// Load via PEM.
 	der, err := x509.MarshalPKCS8PrivateKey(priv)

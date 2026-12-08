@@ -19,6 +19,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/therootcompany/golib/3p/pkctestkeys"
 )
 
 // ============================================================
@@ -29,29 +31,33 @@ var testNow = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
 func mustECKey(t *testing.T, curve elliptic.Curve) *ecdsa.PrivateKey {
 	t.Helper()
-	k, err := ecdsa.GenerateKey(curve, rand.Reader)
-	if err != nil {
-		t.Fatal(err)
+	switch curve {
+	case elliptic.P256():
+		return pkctestkeys.EC256()
+	case elliptic.P384():
+		return pkctestkeys.EC384()
+	case elliptic.P521():
+		return pkctestkeys.EC521()
 	}
-	return k
+	t.Fatalf("no RFC 9500 fixture for curve %v", curve)
+	return nil
 }
 
 func mustRSAKey(t *testing.T) *rsa.PrivateKey {
 	t.Helper()
-	k, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return k
+	return pkctestkeys.RSA2048()
 }
+
+// The RFC 9421 seed varied in its last byte gives distinct keys for
+// multi-key tests without any keygen.
+var edCalls int
 
 func mustEdKey(t *testing.T) ed25519.PrivateKey {
 	t.Helper()
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return priv
+	seed := pkctestkeys.Ed25519Seed()
+	seed[31] = byte(int(seed[31]) + edCalls)
+	edCalls++
+	return ed25519.NewKeyFromSeed(seed)
 }
 
 func mustFromPrivate(t *testing.T, signer crypto.Signer) *PrivateKey {

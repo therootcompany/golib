@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/therootcompany/golib/3p/pkctestkeys"
 	"github.com/therootcompany/golib/auth/jwt"
 )
 
@@ -17,13 +18,10 @@ import (
 // serialized JWKS document bytes.
 func testJWKS(t *testing.T) (jwt.PublicKey, []byte) {
 	t.Helper()
-	priv, err := jwt.NewPrivateKey()
+	priv := pkctestkeys.RSA2048()
+	pub, err := jwt.FromPublicKey(&priv.PublicKey)
 	if err != nil {
-		t.Fatalf("NewPrivateKey: %v", err)
-	}
-	pub, err := priv.PublicKey()
-	if err != nil {
-		t.Fatalf("PublicKey: %v", err)
+		t.Fatalf("FromPublicKey: %v", err)
 	}
 	jwks := jwt.WellKnownJWKs{Keys: []jwt.PublicKey{*pub}}
 	data, err := json.Marshal(jwks)
