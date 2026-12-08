@@ -274,8 +274,16 @@ func TestKeyFetcher_Verifier_InitialKeys(t *testing.T) {
 		t.Fatal("expected non-nil verifier from InitialKeys")
 	}
 
-	// Wait for background refresh to complete
-	time.Sleep(500 * time.Millisecond)
+	// The first Verifier call started a background refresh; wait on the
+	// channel it closes, so the test is deterministic without sleeping.
+	select {
+	case <-kf.ensureRefreshing():
+	case <-time.After(10 * time.Millisecond):
+		t.Fatal("background refresh did not complete")
+	}
+	if kf.RefreshedAt().IsZero() {
+		t.Fatal("background refresh fetched no keys")
+	}
 
 	// Now should have fresh keys
 	v2, err := kf.Verifier()
