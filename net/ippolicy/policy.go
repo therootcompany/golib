@@ -86,6 +86,7 @@ var (
 	_ cacheable.Cacheable[Evaluator] = (*Policy)(nil)
 	_ cacheable.Mutable[Evaluator]   = (*Policy)(nil)
 	_ cacheable.Inspectable          = (*Policy)(nil)
+	_ cacheable.Initializable        = (*Policy)(nil)
 )
 
 // New creates a Policy from the given sources. The caller owns the sources and
@@ -151,6 +152,36 @@ func (p *Policy) Revalidate(ctx context.Context) (bool, error) {
 	}
 	go func() { p.refresh.Finish(p.update(ctx)) }()
 	return true, nil
+}
+
+// Init brings the policy to a usable state from what its sources already
+// hold: the iplist sources carry what their constructors loaded, and the
+// prefix set warms from the tables the last successful fetch left on disk.
+// It touches no network. It reports whether any source contributed data;
+// with no data the evaluator fails open, and a background refresh fills the
+// gaps.
+func (p *Policy) Init(ctx context.Context) (bool, error) {
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
+
+	loaded := sourceHasEntries(p.whitelistSource) || sourceHasEntries(p.blacklistExtraSource)
+	if p.blacklist != nil {
+		ok, err := p.blacklist.Init(ctx)
+		if ok {
+			loaded = true
+		}
+		if err != nil {
+			// Publish anyway: a partial cohort is better than nothing, and
+			// the caller still hears about the error.
+			p.publish()
+			return loaded, p.recordError(err)
+		}
+	}
+	return loaded, p.publish()
+}
+
+func sourceHasEntries(source *iplist.IPList) bool {
+	return source != nil && source.Current() != nil
 }
 
 func (p *Policy) update(ctx context.Context) error {
