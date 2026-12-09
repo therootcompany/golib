@@ -44,3 +44,13 @@ type Tickable interface {
 	Start(ctx context.Context, interval time.Duration)
 	Stop() error
 }
+
+// Initializable puts the cache in a ready state - such as a warm-start from
+// disk cache. Implementations should be idempotent.
+type Initializable interface {
+	// Init brings the source to a usable state from what it already has, if
+	// anything. It reports whether a snapshot is available; an available
+	// snapshot may be empty, so callers must not infer availability from the
+	// value itself.
+	Init(ctx context.Context) (loaded bool, err error)
+}
