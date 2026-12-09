@@ -101,15 +101,11 @@ func main() {
 	fmt.Fprintf(os.Stderr, "Syncing %s -> %s... ", url, absPath)
 	t := time.Now()
 	repo := gitshallow.New(url, absPath, cfg.Depth, cfg.Branch)
-	updated, err := repo.Update(ctx)
+	status, err := repo.Update(ctx)
 	if err != nil {
 		fmt.Fprintln(os.Stderr)
 		fmt.Fprintf(os.Stderr, "error: sync: %v\n", err)
 		os.Exit(1)
 	}
-	state := "already up to date"
-	if updated {
-		state = "updated"
-	}
-	fmt.Fprintf(os.Stderr, "%s (%s)\n", time.Since(t).Round(time.Millisecond), state)
+	fmt.Fprintf(os.Stderr, "%s (%s)\n", time.Since(t).Round(time.Millisecond), status)
 }
