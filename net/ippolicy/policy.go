@@ -79,12 +79,15 @@ type Policy struct {
 	refresh  cacheable.Refresh
 	loadMu   sync.Mutex
 	interval time.Duration
+	start    sync.Once
+	cancel   context.CancelFunc
 }
 
 var (
 	_ cacheable.Cacheable[Evaluator] = (*Policy)(nil)
 	_ cacheable.Mutable[Evaluator]   = (*Policy)(nil)
 	_ cacheable.Inspectable          = (*Policy)(nil)
+	_ cacheable.Tickable             = (*Policy)(nil)
 )
 
 // New creates a Policy from the given sources. The caller owns the sources and
@@ -282,10 +285,41 @@ func (p *Policy) Status() cacheable.Status {
 	return status
 }
 
-// Stop stops policy source and DNS refresh work.
+// Start begins an optional background revalidation of the policy sources at
+// interval. A zero interval uses the domain set default. Each source decides
+// for itself whether a refresh is due, so ticking the policy does not force a
+// fetch of every source on every tick. Start is optional: a policy refreshed by
+// Revalidate needs no ticker.
+func (p *Policy) Start(ctx context.Context, interval time.Duration) {
+	p.start.Do(func() {
+		if interval <= 0 {
+			interval = DefaultDomainSetRefreshInterval
+		}
+		tickCtx, cancel := context.WithCancel(ctx)
+		p.cancel = cancel
+		go func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-tickCtx.Done():
+					return
+				case <-ticker.C:
+					_, _ = p.Revalidate(tickCtx)
+				}
+			}
+		}()
+	})
+}
+
+// Stop stops the background ticker and the policy sources' refresh work, and
+// waits for any in-flight refresh. It is safe without a matching Start.
 func (p *Policy) Stop() error {
 	if p == nil {
 		return nil
+	}
+	if p.cancel != nil {
+		p.cancel()
 	}
 	var errs []error
 	if p.whitelist != nil {
