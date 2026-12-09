@@ -231,7 +231,7 @@ func main() {
 	loadBlocklists := func() {
 		fmt.Fprint(os.Stderr, "Loading blocklists... ")
 		t := time.Now()
-		if err := blocklists.Load(context.Background(), true); err != nil {
+		if err := loadAndWait(context.Background(), blocklists); err != nil {
 			fmt.Fprintln(os.Stderr)
 			log.Printf("blocklists: %v", err)
 			if !asyncServe {
@@ -284,7 +284,7 @@ func main() {
 	})
 	fmt.Fprint(os.Stderr, "Loading geoip... ")
 	tGeo := time.Now()
-	if err := geoSet.Load(context.Background(), true); err != nil {
+	if err := loadAndWait(context.Background(), geoSet); err != nil {
 		fmt.Fprintln(os.Stderr)
 		log.Fatalf("geoip: %v", err)
 	}
@@ -303,7 +303,7 @@ func main() {
 		loadWhitelist = func() {
 			fmt.Fprint(os.Stderr, "Loading whitelist... ")
 			t := time.Now()
-			if err := whitelistSet.Load(context.Background(), true); err != nil {
+			if err := loadAndWait(context.Background(), whitelistSet); err != nil {
 				fmt.Fprintln(os.Stderr)
 				log.Printf("whitelist: %v", err)
 				if !asyncServe {
@@ -385,4 +385,15 @@ func main() {
 	if err := cfg.serve(ctx); err != nil {
 		log.Fatalf("serve: %v", err)
 	}
+}
+
+// loadAndWait revalidates and waits for the refresh this call started, or
+// the one already in flight.
+func loadAndWait(ctx context.Context, s *dataset.Set) error {
+	handle, err := s.Revalidate(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = handle.Wait(ctx)
+	return err
 }

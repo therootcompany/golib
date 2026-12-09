@@ -72,12 +72,12 @@ func TestIPList_RevalidateCoalesces(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			started, err := src.Revalidate(t.Context())
+			handle, err := src.Revalidate(t.Context())
 			if err != nil {
 				t.Errorf("Revalidate: %v", err)
 				return
 			}
-			if started {
+			if handle != nil {
 				startedCount.Add(1)
 			}
 		}()
@@ -92,7 +92,7 @@ func TestIPList_RevalidateCoalesces(t *testing.T) {
 	wg.Wait()
 
 	// Subsequent requests after release serve immediately; drain.
-	if _, err := src.Load(t.Context(), true); err != nil {
+	if err := loadAndWait(t.Context(), src); err != nil {
 		t.Logf("drain: %v", err)
 	}
 	if startedCount.Load() != 1 {
@@ -120,7 +120,7 @@ func TestIPList_SetDuringRefreshNotClobbered(t *testing.T) {
 	// Force due and start a blocking refresh.
 	clearIPCache(t, src.config.CacheDir)
 	src.config.RefreshInterval = 0
-	if started, _ := src.Revalidate(t.Context()); !started {
+	if handle, _ := src.Revalidate(t.Context()); handle == nil {
 		t.Fatal("Revalidate should start")
 	}
 	time.Sleep(20 * time.Millisecond)
@@ -139,7 +139,7 @@ func TestIPList_SetDuringRefreshNotClobbered(t *testing.T) {
 
 	// Release the stale refresh; it must not overwrite the manual value.
 	close(release)
-	_, _ = src.Load(t.Context(), true)
+	_ = loadAndWait(t.Context(), src)
 	if got := src.Current(); got == nil || len(*got) != 1 || (*got)[0] != "10.0.0.1" {
 		t.Errorf("after stale refresh Current = %v, want 10.0.0.1 (generation guard)", got)
 	}
@@ -163,7 +163,7 @@ func TestIPList_ClearDuringRefreshPreventsPublication(t *testing.T) {
 
 	clearIPCache(t, src.config.CacheDir)
 	src.config.RefreshInterval = 0
-	if started, _ := src.Revalidate(t.Context()); !started {
+	if handle, _ := src.Revalidate(t.Context()); handle == nil {
 		t.Fatal("Revalidate should start")
 	}
 	time.Sleep(20 * time.Millisecond)
@@ -179,7 +179,7 @@ func TestIPList_ClearDuringRefreshPreventsPublication(t *testing.T) {
 	}
 
 	close(release)
-	_, _ = src.Load(t.Context(), true)
+	_ = loadAndWait(t.Context(), src)
 	if src.Current() != nil {
 		t.Errorf("Current = %v after Clear+stale refresh, want nil (generation guard)", src.Current())
 	}
@@ -204,8 +204,8 @@ func TestIPList_DetachedContextSurvivesCallerCancel(t *testing.T) {
 	clearIPCache(t, src.config.CacheDir)
 	src.config.RefreshInterval = 0
 	ctx, cancel := context.WithCancel(t.Context())
-	if started, err := src.Revalidate(ctx); err != nil || !started {
-		t.Fatalf("Revalidate started=%v err=%v", started, err)
+	if handle, err := src.Revalidate(ctx); err != nil || handle == nil {
+		t.Fatalf("Revalidate handle=%v err=%v", handle, err)
 	}
 	cancel()
 	time.Sleep(30 * time.Millisecond)
@@ -213,7 +213,7 @@ func TestIPList_DetachedContextSurvivesCallerCancel(t *testing.T) {
 		t.Fatalf("server hit %d times after caller cancel, want 2 (detached)", got)
 	}
 	close(release)
-	if _, err := src.Load(t.Context(), true); err != nil {
+	if err := loadAndWait(t.Context(), src); err != nil {
 		t.Fatalf("Load after cancel: %v", err)
 	}
 }
@@ -239,10 +239,20 @@ func TestIPList_KeepsLastGoodOnRefreshFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	src.config.RefreshInterval = 0
-	if _, err := src.Load(t.Context(), true); err == nil {
+	if err := loadAndWait(t.Context(), src); err == nil {
 		t.Fatal("expected refresh error")
 	}
 	if got := src.Current(); got == nil || len(*got) != 1 || (*got)[0] != "192.0.2.1" {
 		t.Errorf("last-good lost after failure: %#v", got)
 	}
+}
+
+// loadAndWait revalidates and waits for the refresh this call started.
+func loadAndWait(ctx context.Context, src *IPList) error {
+	handle, err := src.Revalidate(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = handle.Wait(ctx)
+	return err
 }

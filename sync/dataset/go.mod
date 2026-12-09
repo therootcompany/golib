@@ -3,3 +3,5 @@ module github.com/therootcompany/golib/sync/dataset
 go 1.26.0
 
 require github.com/therootcompany/golib/sync/cacheable v0.1.0
+
+replace github.com/therootcompany/golib/sync/cacheable => ../cacheable

@@ -24,7 +24,7 @@ func TestPolicyLoadPublishesUpdatedSnapshot(t *testing.T) {
 	p := New(t.Context(), Config{Whitelist: whitelist, RefreshInterval: time.Nanosecond})
 	defer p.Stop()
 
-	evaluator, err := p.Load(t.Context(), true)
+	evaluator, err := loadAndWait(t.Context(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestPolicyLoadPublishesUpdatedSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	evaluator, err = p.Load(t.Context(), true)
+	evaluator, err = loadAndWait(t.Context(), p)
 	if err != nil {
 		t.Fatal(err)
 	}

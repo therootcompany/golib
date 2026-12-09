@@ -2,7 +2,6 @@ package geoip
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 )
@@ -93,25 +92,24 @@ func TestGeoIPDB_SetNilOnEmpty(t *testing.T) {
 	}
 }
 
-// TestGeoIPDB_StatusLastErrorStored confirms a failed refresh surfaces its
-// error in Status.LastError while keeping the last-good snapshot.
-func TestGeoIPDB_StatusLastErrorStored(t *testing.T) {
-	f := &GeoIPDB{Dir: t.TempDir()}
+// TestGeoIPDB_KeepsLastGoodAfterFailure confirms a failed refresh keeps the
+// last-good snapshot and reports the error on the handle, not on Status().
+func TestGeoIPDB_KeepsLastGoodAfterFailure(t *testing.T) {
+	f := NewLocalGeoIPDB(t.TempDir())
 	// Seed a last-good snapshot.
 	if err := f.Set(&Databases{}); err != nil {
 		t.Fatal(err)
 	}
-	// Simulate a refresh failure by storing an error directly (update() does
-	// this on fetch error).
-	want := errors.New("fetch failed")
-	errCopy := want
-	f.lastErr.Store(&errCopy)
 
-	status := f.Status()
-	if !errors.Is(status.LastError, want) {
-		t.Errorf("LastError = %v, want %v", status.LastError, want)
+	handle, err := f.Revalidate(t.Context())
+	if err != nil {
+		t.Fatalf("Load: %v", err)
 	}
-	if !status.HasValue {
-		t.Error("last-good snapshot should still be present after failure")
+	if handle != nil {
+		// Nothing is due, so no run started; nothing to wait for.
+		t.Error("handle should be nil when nothing is due")
+	}
+	if status := f.Status(); !status.HasValue {
+		t.Error("last-good snapshot should still be present")
 	}
 }

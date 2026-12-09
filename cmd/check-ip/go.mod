@@ -18,3 +18,11 @@ require (
 	golang.org/x/sync v0.20.0 // indirect
 	golang.org/x/sys v0.45.0 // indirect
 )
+
+replace (
+	github.com/therootcompany/golib/net/geoip => ../../net/geoip
+	github.com/therootcompany/golib/net/gitshallow => ../../net/gitshallow
+	github.com/therootcompany/golib/net/httpcache => ../../net/httpcache
+	github.com/therootcompany/golib/sync/cacheable => ../../sync/cacheable
+	github.com/therootcompany/golib/sync/dataset => ../../sync/dataset
+)

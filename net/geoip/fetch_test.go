@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/therootcompany/golib/sync/cacheable"
 	"time"
 )
 
@@ -37,7 +39,7 @@ func joinSpace(ss []string) string {
 }
 
 // TestGeoIPDBDownloadAuth verifies the first fetch issues a Basic-auth GET,
-// writes the tarball to disk, and reports updated=true. A second fetch within
+// writes the tarball to disk, and reports UpdateChanged. A second fetch within
 // MaxAge skips HTTP entirely (server hit count stays at 1).
 func TestGeoIPDBDownloadAuth(t *testing.T) {
 	const (
@@ -78,8 +80,8 @@ func TestGeoIPDBDownloadAuth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch #1: %v", err)
 	}
-	if !updated {
-		t.Fatal("Fetch #1: expected updated=true")
+	if updated != cacheable.UpdateChanged {
+		t.Fatal("Fetch #1: expected changed")
 	}
 	if got := atomic.LoadInt32(&hits); got != 1 {
 		t.Fatalf("Fetch #1: server hits = %d, want 1", got)
@@ -93,8 +95,8 @@ func TestGeoIPDBDownloadAuth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch #2: %v", err)
 	}
-	if updated {
-		t.Fatal("Fetch #2: expected updated=false within MaxAge")
+	if updated != cacheable.UpdateUnchanged {
+		t.Fatal("Fetch #2: expected unchanged within MaxAge")
 	}
 	if got := atomic.LoadInt32(&hits); got != 1 {
 		t.Fatalf("Fetch #2: server hits = %d, want 1 (MaxAge gate)", got)
@@ -102,8 +104,8 @@ func TestGeoIPDBDownloadAuth(t *testing.T) {
 }
 
 // TestGeoIPDBConditionalGET verifies the conditional-GET flow: a stale local
-// file triggers an If-None-Match GET. A 304 reports updated=false; a 200 with
-// a new ETag reports updated=true and rewrites the file.
+// file triggers an If-None-Match GET. A 304 reports UpdateUnchanged; a 200 with
+// a new ETag reports UpdateChanged and rewrites the file.
 func TestGeoIPDBConditionalGET(t *testing.T) {
 	var hits, condHits int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -140,8 +142,8 @@ func TestGeoIPDBConditionalGET(t *testing.T) {
 	f.HTTPClient = srv.Client()
 
 	// Prime with v1.
-	if updated, err := f.Update(context.Background()); err != nil || !updated {
-		t.Fatalf("prime: updated=%v err=%v", updated, err)
+	if updated, err := f.Update(context.Background()); err != nil || updated != cacheable.UpdateChanged {
+		t.Fatalf("prime: status=%v err=%v", updated, err)
 	}
 	if got := atomic.LoadInt32(&hits); got != 1 {
 		t.Fatalf("prime hits = %d, want 1", got)
@@ -155,16 +157,16 @@ func TestGeoIPDBConditionalGET(t *testing.T) {
 	}
 
 	// Server now returns 304 (not modified) for the conditional request.
-	if updated, err := f.Update(context.Background()); err != nil || updated {
-		t.Fatalf("304 path: updated=%v err=%v", updated, err)
+	if updated, err := f.Update(context.Background()); err != nil || updated != cacheable.UpdateUnchanged {
+		t.Fatalf("304 path: status=%v err=%v", updated, err)
 	}
 	if got := atomic.LoadInt32(&hits); got != 2 {
 		t.Fatalf("after 304 hits = %d, want 2", got)
 	}
 
 	// Server now returns 200 with the new body/ETag.
-	if updated, err := f.Update(context.Background()); err != nil || !updated {
-		t.Fatalf("200 path: updated=%v err=%v", updated, err)
+	if updated, err := f.Update(context.Background()); err != nil || updated != cacheable.UpdateChanged {
+		t.Fatalf("200 path: status=%v err=%v", updated, err)
 	}
 	if got := atomic.LoadInt32(&hits); got != 3 {
 		t.Fatalf("after 200 hits = %d, want 3", got)

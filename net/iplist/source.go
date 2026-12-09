@@ -35,7 +35,6 @@ type IPList struct {
 	start      sync.Once
 	generation atomic.Uint64
 	loadedAt   atomic.Pointer[time.Time]
-	lastErr    atomic.Pointer[error]
 	refresh    cacheable.Refresh
 }
 
@@ -52,7 +51,12 @@ func NewIPList(ctx context.Context, config IPListConfig) (*IPList, error) {
 	}
 	sourceCtx, cancel := context.WithCancel(ctx)
 	s := &IPList{ctx: sourceCtx, cancel: cancel, config: config}
-	if _, err := s.Load(ctx, true); err != nil {
+	handle, err := s.Revalidate(ctx)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	if _, err := handle.Wait(ctx); err != nil {
 		cancel()
 		return nil, err
 	}
@@ -71,13 +75,14 @@ func (s *IPList) Due(ctx context.Context) (bool, error) {
 	return !status.HasValue || status.StaleAt.IsZero() || !time.Now().Before(status.StaleAt), nil
 }
 
-func (s *IPList) Revalidate(ctx context.Context) (started bool, err error) {
+func (s *IPList) Revalidate(ctx context.Context) (*cacheable.Handle, error) {
 	due, err := s.Due(ctx)
 	if err != nil || !due {
-		return false, err
+		return nil, err
 	}
-	if !s.refresh.Begin() {
-		return false, nil
+	handle := s.refresh.Begin()
+	if handle == nil {
+		return nil, nil
 	}
 	go func() {
 		timeout := s.config.RefreshTimeout
@@ -88,37 +93,24 @@ func (s *IPList) Revalidate(ctx context.Context) (started bool, err error) {
 		defer cancel()
 		s.refresh.Finish(s.update(refreshCtx))
 	}()
-	return true, nil
+	return handle, nil
 }
 
-func (s *IPList) update(ctx context.Context) error {
+func (s *IPList) update(ctx context.Context) (cacheable.UpdateStatus, error) {
 	generation := s.generation.Load()
 	entries, err := s.load(ctx)
 	if err != nil {
-		errCopy := err
-		s.lastErr.Store(&errCopy)
-		return err
+		return cacheable.UpdateUnknown, err
 	}
 	old := s.current.Load()
 	changed := old == nil || !sameEntries(*old, entries)
 	if changed && s.generation.Load() == generation {
 		s.store(entries)
 	}
-	s.lastErr.Store(nil)
-	return nil
-}
-
-func (s *IPList) Load(ctx context.Context, wait bool) (*[]string, error) {
-	_, startErr := s.Revalidate(ctx)
-	if startErr != nil {
-		return s.Current(), startErr
+	if changed {
+		return cacheable.UpdateChanged, nil
 	}
-	if s.Current() == nil || wait {
-		if err := s.refresh.Wait(ctx); err != nil {
-			return s.Current(), err
-		}
-	}
-	return s.Current(), nil
+	return cacheable.UpdateUnchanged, nil
 }
 
 func (s *IPList) Set(entries *[]string) error {
@@ -142,11 +134,7 @@ func (s *IPList) Status() cacheable.Status {
 	if t := s.loadedAt.Load(); t != nil {
 		loadedAt = *t
 	}
-	var lastErr error
-	if p := s.lastErr.Load(); p != nil {
-		lastErr = *p
-	}
-	status := cacheable.Status{LoadedAt: loadedAt, HasValue: s.Current() != nil, Refreshing: s.refresh.Running(), LastError: lastErr}
+	status := cacheable.Status{LoadedAt: loadedAt, HasValue: s.Current() != nil}
 	if !loadedAt.IsZero() {
 		status.StaleAt = loadedAt.Add(s.config.RefreshInterval)
 	}
