@@ -7,7 +7,7 @@ require (
 	github.com/therootcompany/golib/net/gitshallow v0.10.0
 	github.com/therootcompany/golib/net/ipcohort v0.9.0
 	github.com/therootcompany/golib/net/iplist v0.9.2
-	github.com/therootcompany/golib/sync/cacheable v0.1.0
+	github.com/therootcompany/golib/sync/cacheable v0.2.0
 )
 
 require (
