@@ -12,12 +12,10 @@ import (
 	"github.com/therootcompany/golib/sync/dataset"
 )
 
-// loadAndWait revalidates and waits for the run this call started. It returns
-// nil when a run was already in flight, because Revalidate reports that with a
-// nil handle rather than waiting on someone else's run.
+// loadAndWait revalidates and waits for the run that is or becomes current.
 func loadAndWait(ctx context.Context, s *dataset.Set) error {
 	handle, err := s.Revalidate(ctx)
-	if err != nil || handle == nil {
+	if err != nil {
 		return err
 	}
 	_, err = handle.Wait(ctx)
@@ -50,8 +48,8 @@ func (b *blockingUpstream) Update(ctx context.Context) (cacheable.UpdateStatus, 
 func (b *blockingUpstream) unblock() { close(b.release) }
 
 // TestSet_RevalidateCoalescesConcurrentCallers confirms that many concurrent
-// Revalidate calls result in exactly one upstream Update while the first is
-// in flight, and that the other callers get a nil Handle.
+// Revalidate calls result in exactly one upstream Update while the first is in
+// flight, and that every caller gets the same Handle for that one run.
 func TestSet_RevalidateCoalescesConcurrentCallers(t *testing.T) {
 	up := newBlockingUpstream()
 	s := dataset.NewSet(up)
@@ -61,11 +59,11 @@ func TestSet_RevalidateCoalescesConcurrentCallers(t *testing.T) {
 	})
 
 	ctx := t.Context()
-	startedCount := atomic.Int32{}
 	const n = 16
 	var wg sync.WaitGroup
 	wg.Add(n)
 	start := make(chan struct{})
+	var handles sync.Map
 	for range n {
 		go func() {
 			defer wg.Done()
@@ -76,7 +74,7 @@ func TestSet_RevalidateCoalescesConcurrentCallers(t *testing.T) {
 				return
 			}
 			if handle != nil {
-				startedCount.Add(1)
+				handles.Store(handle, true)
 			}
 		}()
 	}
@@ -92,8 +90,15 @@ func TestSet_RevalidateCoalescesConcurrentCallers(t *testing.T) {
 	up.unblock()
 	wg.Wait()
 
-	if startedCount.Load() != 1 {
-		t.Errorf("exactly one caller should have started the refresh, got %d", startedCount.Load())
+	// Every caller gets a handle, but they are all the same run: exactly one
+	// distinct handle, because coalescing means one run, not one per caller.
+	runs := 0
+	handles.Range(func(_, _ any) bool {
+		runs++
+		return true
+	})
+	if runs != 1 {
+		t.Errorf("callers saw %d distinct runs, want 1", runs)
 	}
 }
 
@@ -169,8 +174,8 @@ func TestSet_HandleWaitsForRunningRefresh(t *testing.T) {
 		t.Fatalf("initial load: %v", err)
 	}
 
-	// Start a blocking refresh, and confirm a second Revalidate coalesces onto
-	// it (nil handle) rather than starting another.
+	// Start a blocking refresh. A second Revalidate coalesces onto it rather
+	// than starting another, and hands back the same run's handle.
 	up.release = make(chan struct{})
 	first, err := s.Revalidate(ctx)
 	if err != nil {
@@ -179,8 +184,12 @@ func TestSet_HandleWaitsForRunningRefresh(t *testing.T) {
 	if first == nil {
 		t.Fatal("Revalidate should start")
 	}
-	if second, _ := s.Revalidate(ctx); second != nil {
-		t.Fatal("a second Revalidate must coalesce onto the in-flight run")
+	second, err := s.Revalidate(ctx)
+	if err != nil {
+		t.Fatalf("Revalidate: %v", err)
+	}
+	if second == nil {
+		t.Fatal("Revalidate must return the in-flight handle")
 	}
 	time.Sleep(20 * time.Millisecond)
 

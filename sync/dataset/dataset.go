@@ -163,9 +163,11 @@ func (s *Set) Due(ctx context.Context) (bool, error) {
 }
 
 // Revalidate checks whether work is due and starts one asynchronous update.
-// Concurrent calls coalesce onto the same update. Revalidate returns the Handle
-// for the run this call started, or nil when no run started (not due, or one is
-// already in flight).
+// Revalidate checks whether work is due and starts one asynchronous update.
+// Concurrent calls coalesce onto the same update. It returns the Handle for the
+// run that is or becomes current - the one this call started, or the one already
+// in flight - and nil only when no refresh is due and none is running. Waiting
+// on a nil Handle is a no-op.
 //
 // The update runs with a detached context bounded by RefreshTimeout (default 5
 // minutes) so a cancelled caller context does not kill background work.
@@ -176,7 +178,9 @@ func (s *Set) Revalidate(ctx context.Context) (*cacheable.Handle, error) {
 	}
 	handle := s.refresh.Begin()
 	if handle == nil {
-		return nil, nil
+		// A run is already in flight; hand back its handle so the caller
+		// can wait on it.
+		return s.refresh.Current(), nil
 	}
 	go func() {
 		timeout := s.RefreshTimeout

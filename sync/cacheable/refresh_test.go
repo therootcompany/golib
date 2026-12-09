@@ -145,6 +145,24 @@ func TestHandle_WaitKeepsItsRefreshResult(t *testing.T) {
 	}
 }
 
+// TestRefresh_CurrentIsNilAtRest confirms Current reports nothing when no run is
+// in flight, so a source's Revalidate can return nil only in that case.
+func TestRefresh_CurrentIsNilAtRest(t *testing.T) {
+	var r Refresh
+	if h := r.Current(); h != nil {
+		t.Fatal("Current must be nil before any run")
+	}
+
+	h := r.Begin()
+	if h == nil {
+		t.Fatal("Begin must succeed")
+	}
+	r.Finish(UpdateChanged, nil)
+	if h2 := r.Current(); h2 != nil {
+		t.Fatal("Current must be nil once the run finished")
+	}
+}
+
 // TestRefresh_CurrentReturnsInFlightHandle confirms a caller that lost Begin can
 // still wait on the run that is actually running.
 func TestRefresh_CurrentReturnsInFlightHandle(t *testing.T) {

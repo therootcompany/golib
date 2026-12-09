@@ -64,7 +64,7 @@ func TestIPList_RevalidateCoalesces(t *testing.T) {
 	src.config.RefreshInterval = 0 // always due
 
 	const n = 12
-	var startedCount atomic.Int32
+	var handles sync.Map
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	wg.Add(n)
@@ -78,7 +78,7 @@ func TestIPList_RevalidateCoalesces(t *testing.T) {
 				return
 			}
 			if handle != nil {
-				startedCount.Add(1)
+				handles.Store(handle, true)
 			}
 		}()
 	}
@@ -95,8 +95,14 @@ func TestIPList_RevalidateCoalesces(t *testing.T) {
 	if err := loadAndWait(t.Context(), src); err != nil {
 		t.Logf("drain: %v", err)
 	}
-	if startedCount.Load() != 1 {
-		t.Errorf("exactly one caller should have started, got %d", startedCount.Load())
+	// Every caller gets a handle, but they are all the same run.
+	runs := 0
+	handles.Range(func(_, _ any) bool {
+		runs++
+		return true
+	})
+	if runs != 1 {
+		t.Errorf("callers saw %d distinct runs, want 1", runs)
 	}
 }
 

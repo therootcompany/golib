@@ -75,6 +75,10 @@ func (s *IPList) Due(ctx context.Context) (bool, error) {
 	return !status.HasValue || status.StaleAt.IsZero() || !time.Now().Before(status.StaleAt), nil
 }
 
+// Revalidate starts a refresh when one is due and returns the Handle for the run
+// that is or becomes current - the one this call started, or the one already in
+// flight - and nil only when no refresh is due and none is running. Waiting on a
+// nil Handle is a no-op.
 func (s *IPList) Revalidate(ctx context.Context) (*cacheable.Handle, error) {
 	due, err := s.Due(ctx)
 	if err != nil || !due {
@@ -82,7 +86,9 @@ func (s *IPList) Revalidate(ctx context.Context) (*cacheable.Handle, error) {
 	}
 	handle := s.refresh.Begin()
 	if handle == nil {
-		return nil, nil
+		// A run is already in flight; hand back its handle so the caller
+		// can wait on it.
+		return s.refresh.Current(), nil
 	}
 	go func() {
 		timeout := s.config.RefreshTimeout

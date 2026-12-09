@@ -126,6 +126,9 @@ func (f *GeoIPDB) Due(ctx context.Context) (bool, error) {
 }
 
 // Revalidate fetches archives when stale and publishes City and ASN together.
+// It returns the Handle for the run that is or becomes current - the one this
+// call started, or the one already in flight - and nil only when no refresh is
+// due and none is running. Waiting on a nil Handle is a no-op.
 func (f *GeoIPDB) Revalidate(ctx context.Context) (*cacheable.Handle, error) {
 	due, err := f.Due(ctx)
 	if err != nil || !due {
@@ -133,7 +136,9 @@ func (f *GeoIPDB) Revalidate(ctx context.Context) (*cacheable.Handle, error) {
 	}
 	handle := f.refresh.Begin()
 	if handle == nil {
-		return nil, nil
+		// A run is already in flight; hand back its handle so the caller
+		// can wait on it.
+		return f.refresh.Current(), nil
 	}
 	go func() {
 		timeout := f.RefreshTimeout

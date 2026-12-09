@@ -81,6 +81,10 @@ func (ps *IPPrefixSet) Due(ctx context.Context) (bool, error) {
 	return !status.HasValue || status.StaleAt.IsZero() || !time.Now().Before(status.StaleAt), nil
 }
 
+// Revalidate refreshes the prefix set when one is due and returns the Handle for
+// the run that is or becomes current - the one this call started, or the one
+// already in flight - and nil only when no refresh is due and none is running.
+// Waiting on a nil Handle is a no-op.
 func (ps *IPPrefixSet) Revalidate(ctx context.Context) (*cacheable.Handle, error) {
 	due, err := ps.Due(ctx)
 	if err != nil || !due {
@@ -88,7 +92,9 @@ func (ps *IPPrefixSet) Revalidate(ctx context.Context) (*cacheable.Handle, error
 	}
 	handle := ps.refresh.Begin()
 	if handle == nil {
-		return nil, nil
+		// A run is already in flight; hand back its handle so the caller
+		// can wait on it.
+		return ps.refresh.Current(), nil
 	}
 	go func() {
 		timeout := ps.RefreshTimeout
