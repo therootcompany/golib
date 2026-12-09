@@ -159,7 +159,8 @@ func (p *Policy) Revalidate(ctx context.Context) (bool, error) {
 // prefix set warms from the tables the last successful fetch left on disk.
 // It touches no network. It reports whether any source contributed data;
 // with no data the evaluator fails open, and a background refresh fills the
-// gaps.
+// gaps. The load time is the oldest source snapshot, and stays zero while
+// any source has no data.
 func (p *Policy) Init(ctx context.Context) (bool, error) {
 	p.loadMu.Lock()
 	defer p.loadMu.Unlock()
@@ -173,15 +174,42 @@ func (p *Policy) Init(ctx context.Context) (bool, error) {
 		if err != nil {
 			// Publish anyway: a partial cohort is better than nothing, and
 			// the caller still hears about the error.
-			p.publish()
+			p.publish(time.Now())
 			return loaded, p.recordError(err)
 		}
 	}
-	return loaded, p.publish()
+	return loaded, p.publish(oldestSourceLoad(p))
 }
 
 func sourceHasEntries(source *iplist.IPList) bool {
 	return source != nil && source.Current() != nil
+}
+
+// oldestSourceLoad returns the oldest load time among the policy's sources.
+// A source that reports none counts as the zero time, which keeps the policy
+// due until it has data: stamping now would skip the first refresh and serve
+// an incomplete policy for a whole interval. A policy with no sources has
+// nothing to refresh, so it stamps now instead of refreshing endlessly.
+func oldestSourceLoad(p *Policy) time.Time {
+	if p.whitelistSource == nil && p.blacklistExtraSource == nil && p.blacklist == nil {
+		return time.Now()
+	}
+	oldest := time.Now()
+	older := func(t time.Time) {
+		if t.Before(oldest) {
+			oldest = t
+		}
+	}
+	if p.whitelistSource != nil {
+		older(p.whitelistSource.Status().LoadedAt)
+	}
+	if p.blacklistExtraSource != nil {
+		older(p.blacklistExtraSource.Status().LoadedAt)
+	}
+	if p.blacklist != nil {
+		older(p.blacklist.Status().LoadedAt)
+	}
+	return oldest
 }
 
 func (p *Policy) update(ctx context.Context) error {
@@ -189,7 +217,7 @@ func (p *Policy) update(ctx context.Context) error {
 	defer p.loadMu.Unlock()
 
 	if p.whitelistSource == nil {
-		return p.publish()
+		return p.publish(time.Now())
 	}
 	if _, err := p.whitelistSource.Load(ctx, true); err != nil {
 		return p.recordError(err)
@@ -206,10 +234,10 @@ func (p *Policy) update(ctx context.Context) error {
 			return p.recordError(err)
 		}
 	}
-	return p.publish()
+	return p.publish(time.Now())
 }
 
-func (p *Policy) publish() error {
+func (p *Policy) publish(at time.Time) error {
 	e := &Evaluator{}
 	if p.whitelist != nil {
 		e.whitelist = p.whitelist.Current()
@@ -221,8 +249,7 @@ func (p *Policy) publish() error {
 		e.blacklist = p.blacklist.Current()
 	}
 	p.current.Store(e)
-	now := time.Now()
-	p.loadedAt.Store(&now)
+	p.loadedAt.Store(&at)
 	p.lastErr.Store(nil)
 	return nil
 }

@@ -242,7 +242,8 @@ func (ps *IPPrefixSet) reload(ctx context.Context) (*ipcohort.Cohort, error) {
 }
 
 // Init brings the prefix set to a usable state from the tables the last
-// successful fetch left on disk. It touches no network.
+// successful fetch left on disk. It touches no network. The load time is the
+// newest table's mtime, so a stale cache is due immediately.
 func (ps *IPPrefixSet) Init(ctx context.Context) (bool, error) {
 	paths := make([]string, len(ps.files))
 	for i, f := range ps.files {
@@ -260,16 +261,33 @@ func (ps *IPPrefixSet) Init(ctx context.Context) (bool, error) {
 
 	// Publish even a partial parse: what loaded is better than nothing, and the
 	// caller still hears about the error.
-	ps.publish(cohort)
+	ps.publish(cohort, newestMTime(paths))
 	return true, err
 }
 
-// publish stores cohort and stamps the load time.
-func (ps *IPPrefixSet) publish(cohort *ipcohort.Cohort) {
+// publish stores cohort and stamps the given load time.
+func (ps *IPPrefixSet) publish(cohort *ipcohort.Cohort, at time.Time) {
 	ps.generation.Add(1)
 	ps.cohort.Store(cohort)
-	now := time.Now()
-	ps.loadedAt.Store(&now)
+	ps.loadedAt.Store(&at)
+}
+
+// newestMTime returns the most recent modification time among the paths, or
+// the zero time if none can be read: unknown age counts as stale. Tables
+// change on different cadences; one untouched for months must not pin the
+// whole set's age.
+func newestMTime(paths []string) time.Time {
+	var newest time.Time
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		if m := info.ModTime(); m.After(newest) {
+			newest = m
+		}
+	}
+	return newest
 }
 
 // cachedCohortValid reports whether the current cohort can be reused

@@ -136,11 +136,60 @@ func TestIPPrefixSet_InitIsIdempotent(t *testing.T) {
 	if loaded, err := ps.Init(context.Background()); err != nil || !loaded {
 		t.Fatalf("second Init: loaded=%v err=%v", loaded, err)
 	}
-	if ps.Status().LoadedAt.Equal(first) {
-		t.Error("Init should still stamp the load time")
+	if !ps.Status().LoadedAt.Equal(first) {
+		t.Error("Init should stamp the tables' mtime, which does not move")
 	}
 	if !ps.Contains(netip.MustParseAddr("192.0.2.5")) {
 		t.Error("the cohort should still be there")
+	}
+}
+
+// TestIPPrefixSet_InitStampsTheNewestTableMTime is the regression test for
+// the cache-age bug: Init used to stamp time.Now(), so a cache from days
+// ago looked fresh for a whole refresh interval. Both tables are backdated
+// into the past on different cadences, so the stamp must be the newest
+// table's mtime: not now, and not the table untouched for two days.
+func TestIPPrefixSet_InitStampsTheNewestTableMTime(t *testing.T) {
+	ps, repo, work := newTestRepo(t, "192.0.2.0/24\n")
+
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = work
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(work, "networks.txt"), []byte("198.51.100.0/24\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "networks.txt")
+	git("commit", "-m", "add networks")
+	git("push", "origin", "main")
+	if _, err := repo.Update(context.Background()); err != nil {
+		t.Fatalf("seed second table: %v", err)
+	}
+	ps.files = []string{"blocklist.txt", "networks.txt"}
+
+	now := time.Now()
+	fresh := now.Add(-time.Hour).Truncate(time.Second)
+	stale := now.Add(-48 * time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(repo.FilePath("blocklist.txt"), fresh, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(repo.FilePath("networks.txt"), stale, stale); err != nil {
+		t.Fatal(err)
+	}
+
+	if loaded, err := ps.Init(context.Background()); err != nil || !loaded {
+		t.Fatalf("Init: loaded=%v err=%v", loaded, err)
+	}
+	if got := ps.Status().LoadedAt; got.IsZero() || got.Before(fresh.Add(-time.Minute)) || got.After(fresh.Add(30*time.Minute)) {
+		t.Errorf("LoadedAt = %s, want the newest table's mtime %s (stale table %s, now %s)", got, fresh, stale, now)
 	}
 }
 
