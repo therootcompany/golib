@@ -215,6 +215,12 @@ func (ps *IPPrefixSet) Contains(addr netip.Addr) bool {
 	return cohort.ContainsAddr(addr)
 }
 
+// reload fetches and, when HEAD moved, republishes the tables. It returns the
+// cohort to publish, or nil to keep the current one.
+//
+// Warming from the tables already on disk is Init's job, not this one: reading
+// them here would parse millions of entries on every refresh that found
+// nothing changed.
 func (ps *IPPrefixSet) reload(ctx context.Context) (*ipcohort.Cohort, error) {
 	updated, err := ps.repo.Update(ctx)
 	if err != nil {
@@ -235,8 +241,43 @@ func (ps *IPPrefixSet) reload(ctx context.Context) (*ipcohort.Cohort, error) {
 		return nil, fmt.Errorf("load files: %w", err)
 	}
 
-	log().Info("prefix set loaded", "entries", commaify(cohort.Size()))
 	return cohort, nil
+}
+
+// Init brings the prefix set to a usable state from the tables the last
+// successful fetch left on disk. It touches no network.
+//
+// It reports whether a snapshot is available. An available snapshot may be
+// empty: missing or corrupt tables fail open, and an empty source is a valid
+// answer. Init is the only way to tell those apart, so callers must not infer
+// it from Current(). Calling Init more than once is a no-op refresh.
+func (ps *IPPrefixSet) Init(ctx context.Context) (bool, error) {
+	paths := make([]string, len(ps.files))
+	for i, f := range ps.files {
+		paths[i] = ps.repo.FilePath(f)
+	}
+	if !filesPresent(paths) {
+		// Nothing on disk: fail open with whatever is published.
+		return false, nil
+	}
+
+	cohort, err := ipcohort.LoadFiles(paths...)
+	if cohort == nil {
+		return false, err
+	}
+
+	// Publish even a partial parse: what loaded is better than nothing, and the
+	// caller still hears about the error.
+	ps.publish(cohort)
+	return true, err
+}
+
+// publish stores cohort and stamps the load time.
+func (ps *IPPrefixSet) publish(cohort *ipcohort.Cohort) {
+	ps.generation.Add(1)
+	ps.cohort.Store(cohort)
+	now := time.Now()
+	ps.loadedAt.Store(&now)
 }
 
 // cachedCohortValid reports whether the current cohort can be reused
