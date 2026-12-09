@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"time"
 
@@ -37,6 +36,11 @@ type Resolver struct {
 	Servers      []string
 	Timeout      time.Duration
 	MaxCNAMEHops int
+
+	// ConfigError records why /etc/resolv.conf could not be used when the
+	// fallback servers were chosen. The library does not log; the caller can
+	// report it.
+	ConfigError error
 }
 
 func New() *Resolver {
@@ -50,11 +54,7 @@ func New() *Resolver {
 		}
 	}
 	if len(r.Servers) == 0 {
-		if err != nil {
-			slog.Warn("dnsresolver: could not read /etc/resolv.conf, using fallback resolvers", "err", err)
-		} else {
-			slog.Warn("dnsresolver: /etc/resolv.conf has no nameservers, using fallback resolvers")
-		}
+		r.ConfigError = err
 		r.Servers = FallbackServers
 	}
 

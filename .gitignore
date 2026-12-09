@@ -45,3 +45,8 @@ worktrees.git
 # Agent session files
 agents/
 LOCAL.md
+
+# Local build artifacts
+cmd/check-ip/check-ip
+cmd/tcpfwd/tcpfwd
+tools/monorel/monorel
