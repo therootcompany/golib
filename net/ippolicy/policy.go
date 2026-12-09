@@ -76,16 +76,18 @@ type Policy struct {
 
 	current  atomic.Pointer[Evaluator]
 	loadedAt atomic.Pointer[time.Time]
-	lastErr  atomic.Pointer[error]
 	refresh  cacheable.Refresh
 	loadMu   sync.Mutex
 	interval time.Duration
+	start    sync.Once
+	cancel   context.CancelFunc
 }
 
 var (
 	_ cacheable.Cacheable[Evaluator] = (*Policy)(nil)
 	_ cacheable.Mutable[Evaluator]   = (*Policy)(nil)
 	_ cacheable.Inspectable          = (*Policy)(nil)
+	_ cacheable.Tickable             = (*Policy)(nil)
 )
 
 // New creates a Policy from the given sources. The caller owns the sources and
@@ -114,21 +116,7 @@ func New(ctx context.Context, config Config) *Policy {
 // Current returns the last published evaluator without blocking.
 func (p *Policy) Current() *Evaluator { return p.current.Load() }
 
-// Load refreshes policy sources and returns the last-good evaluator. With
-// wait=false, a refresh runs in the background when the snapshot is stale.
-// Refresh errors are returned while the previous evaluator is retained.
-func (p *Policy) Load(ctx context.Context, wait bool) (*Evaluator, error) {
-	if _, err := p.Revalidate(ctx); err != nil {
-		return p.lastGood(), err
-	}
-	if p.loadedAt.Load() == nil || wait {
-		if err := p.refresh.Wait(ctx); err != nil {
-			return p.lastGood(), err
-		}
-	}
-	return p.lastGood(), nil
-}
-
+// lastGood returns the current evaluator, or an empty one when nothing has loaded.
 func (p *Policy) lastGood() *Evaluator {
 	if evaluator := p.Current(); evaluator != nil {
 		return evaluator
@@ -144,38 +132,112 @@ func (p *Policy) Due(ctx context.Context) (bool, error) {
 	return !status.HasValue || status.StaleAt.IsZero() || !time.Now().Before(status.StaleAt), nil
 }
 
-func (p *Policy) Revalidate(ctx context.Context) (bool, error) {
+// Revalidate refreshes the policy sources when one is due and returns the Handle
+// for the run that is or becomes current - the one this call started, or the one
+// already in flight - and nil only when no refresh is due and none is running.
+// Waiting on a nil Handle is a no-op.
+func (p *Policy) Revalidate(ctx context.Context) (*cacheable.Handle, error) {
 	due, err := p.Due(ctx)
-	if err != nil || !due || !p.refresh.Begin() {
-		return false, err
+	if err != nil || !due {
+		return nil, err
+	}
+	handle := p.refresh.Begin()
+	if handle == nil {
+		// A run is already in flight; hand back its handle so the caller
+		// can wait on it.
+		return p.refresh.Current(), nil
 	}
 	go func() { p.refresh.Finish(p.update(ctx)) }()
-	return true, nil
+	return handle, nil
 }
 
-func (p *Policy) update(ctx context.Context) error {
+// update reloads every source, publishes the new snapshot, and returns the
+// outcome of the attempt. Soft DNS failures are joined into the returned error
+// without failing the refresh.
+func (p *Policy) update(ctx context.Context) (cacheable.UpdateStatus, error) {
 	p.loadMu.Lock()
 	defer p.loadMu.Unlock()
 
 	if p.whitelistSource == nil {
-		return p.publish()
+		if err := p.publish(); err != nil {
+			return cacheable.UpdateUnknown, err
+		}
+		return cacheable.UpdateUnchanged, nil
 	}
-	if _, err := p.whitelistSource.Load(ctx, true); err != nil {
-		return p.recordError(err)
+
+	changed, soft, err := p.reload(ctx)
+	if err != nil {
+		return cacheable.UpdateUnknown, err
+	}
+
+	status := cacheable.UpdateUnchanged
+	if changed {
+		status = cacheable.UpdateChanged
+	}
+	if err := p.publish(); err != nil {
+		return cacheable.UpdateUnknown, err
+	}
+	return status, errors.Join(soft...)
+}
+
+// reload loads each source in turn and waits for its refresh. It reports
+// whether anything changed and the soft (non-fatal) per-source errors.
+func (p *Policy) reload(ctx context.Context) (changed bool, soft []error, err error) {
+	if changed, err = reloadSource(ctx, p.whitelistSource); err != nil {
+		return false, nil, err
 	}
 	p.whitelist.ReplaceEntries(sourceEntries(p.whitelistSource))
+	// DNS failures are soft: the snapshot still publishes, and the caller
+	// reads them from Status().LastError.
+	if domainErr := p.whitelist.LastError(); domainErr != nil {
+		soft = append(soft, domainErr)
+	}
+	if p.whitelist.LastUpdate() == cacheable.UpdateChanged {
+		changed = true
+	}
+
 	if p.blacklistExtraSource != nil {
-		if _, err := p.blacklistExtraSource.Load(ctx, true); err != nil {
-			return p.recordError(err)
+		if extraChanged, err := reloadSource(ctx, p.blacklistExtraSource); err != nil {
+			return false, nil, err
+		} else {
+			changed = changed || extraChanged
 		}
 		p.blacklistExtra.ReplaceEntries(sourceEntries(p.blacklistExtraSource))
-	}
-	if p.blacklist != nil {
-		if _, err := p.blacklist.Load(ctx, true); err != nil {
-			return p.recordError(err)
+		if domainErr := p.blacklistExtra.LastError(); domainErr != nil {
+			soft = append(soft, domainErr)
+		}
+		if p.blacklistExtra.LastUpdate() == cacheable.UpdateChanged {
+			changed = true
 		}
 	}
-	return p.publish()
+
+	if p.blacklist != nil {
+		handle, err := p.blacklist.Revalidate(ctx)
+		if err != nil {
+			return false, nil, err
+		}
+		status, err := handle.Wait(ctx)
+		if err != nil {
+			return false, nil, err
+		}
+		if status == cacheable.UpdateChanged {
+			changed = true
+		}
+	}
+	return changed, soft, nil
+}
+
+// reloadSource waits for a list source's refresh and reports whether it changed.
+func reloadSource(ctx context.Context, source *iplist.IPList) (bool, error) {
+	handle, err := source.Revalidate(ctx)
+	if err != nil {
+		return false, err
+	}
+	status, err := handle.Wait(ctx)
+	if err != nil {
+		return false, err
+	}
+	return status == cacheable.UpdateChanged, nil
 }
 
 func (p *Policy) publish() error {
@@ -192,14 +254,7 @@ func (p *Policy) publish() error {
 	p.current.Store(e)
 	now := time.Now()
 	p.loadedAt.Store(&now)
-	p.lastErr.Store(nil)
 	return nil
-}
-
-func (p *Policy) recordError(err error) error {
-	errCopy := err
-	p.lastErr.Store(&errCopy)
-	return err
 }
 
 func (p *Policy) Set(e *Evaluator) error {
@@ -223,21 +278,48 @@ func (p *Policy) Status() cacheable.Status {
 	if t := p.loadedAt.Load(); t != nil {
 		loadedAt = *t
 	}
-	var lastErr error
-	if e := p.lastErr.Load(); e != nil {
-		lastErr = *e
-	}
-	status := cacheable.Status{LoadedAt: loadedAt, HasValue: p.Current() != nil, Refreshing: p.refresh.Running(), LastError: lastErr}
+	status := cacheable.Status{LoadedAt: loadedAt, HasValue: p.Current() != nil}
 	if !loadedAt.IsZero() {
 		status.StaleAt = loadedAt.Add(p.interval)
 	}
 	return status
 }
 
-// Stop stops policy source and DNS refresh work.
+// Start begins an optional background revalidation of the policy sources at
+// interval. A zero interval uses the domain set default. Each source decides
+// for itself whether a refresh is due, so ticking the policy does not force a
+// fetch of every source on every tick. Start is optional: a policy refreshed by
+// Revalidate needs no ticker.
+func (p *Policy) Start(ctx context.Context, interval time.Duration) {
+	p.start.Do(func() {
+		if interval <= 0 {
+			interval = DefaultDomainSetRefreshInterval
+		}
+		tickCtx, cancel := context.WithCancel(ctx)
+		p.cancel = cancel
+		go func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-tickCtx.Done():
+					return
+				case <-ticker.C:
+					_, _ = p.Revalidate(tickCtx)
+				}
+			}
+		}()
+	})
+}
+
+// Stop stops the background ticker and the policy sources' refresh work, and
+// waits for any in-flight refresh. It is safe without a matching Start.
 func (p *Policy) Stop() error {
 	if p == nil {
 		return nil
+	}
+	if p.cancel != nil {
+		p.cancel()
 	}
 	var errs []error
 	if p.whitelist != nil {

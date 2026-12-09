@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/therootcompany/golib/net/ipcohort"
+	"github.com/therootcompany/golib/sync/cacheable"
 )
 
 func TestPrefixSetContainsZeroValue(t *testing.T) {
@@ -32,16 +33,16 @@ func TestCachedCohortValidRequiresFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !cachedCohortValid(false, cohort, []string{present}) {
+	if !cachedCohortValid(cacheable.UpdateUnchanged, cohort, []string{present}) {
 		t.Fatal("fresh metadata and present files should use the cache")
 	}
-	if cachedCohortValid(false, cohort, []string{present, filepath.Join(dir, "gone")}) {
+	if cachedCohortValid(cacheable.UpdateUnchanged, cohort, []string{present, filepath.Join(dir, "gone")}) {
 		t.Fatal("missing data file must invalidate the cache")
 	}
-	if cachedCohortValid(false, nil, []string{present}) {
+	if cachedCohortValid(cacheable.UpdateUnchanged, nil, []string{present}) {
 		t.Fatal("nil cohort must not be used")
 	}
-	if cachedCohortValid(true, cohort, []string{present}) {
+	if cachedCohortValid(cacheable.UpdateChanged, cohort, []string{present}) {
 		t.Fatal("updated repo must reload")
 	}
 }

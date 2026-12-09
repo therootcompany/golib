@@ -457,7 +457,11 @@ func (fm *FormMailer) Run(ctx context.Context) error {
 	if blocklistSet != nil {
 		fmt.Fprint(os.Stderr, "Syncing blocklist ... ")
 		t := time.Now()
-		if _, err := blocklistSet.Load(fm.ctx, true); err != nil {
+		handle, err := blocklistSet.Revalidate(fm.ctx)
+		if err == nil {
+			_, err = handle.Wait(fm.ctx)
+		}
+		if err != nil {
 			fmt.Fprintln(os.Stderr)
 			log.Printf("blocklist: %v", err)
 		} else {
@@ -474,7 +478,11 @@ func (fm *FormMailer) Run(ctx context.Context) error {
 	if geoDB != nil {
 		fmt.Fprint(os.Stderr, "Loading geoip ... ")
 		t := time.Now()
-		if _, err := geoDB.Load(fm.ctx, true); err != nil {
+		handle, err := geoDB.Revalidate(fm.ctx)
+		if err == nil {
+			_, err = handle.Wait(fm.ctx)
+		}
+		if err != nil {
 			fmt.Fprintln(os.Stderr)
 			log.Printf("geoip: %v", err)
 		} else {
@@ -671,14 +679,22 @@ func (fm *FormMailer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// background, so the request always uses the newest completed snapshot.
 	if fm.blocklistSet != nil {
 		go func() {
-			if _, err := fm.blocklistSet.Load(fm.ctx, false); err != nil && !errors.Is(err, context.Canceled) {
+			handle, err := fm.blocklistSet.Revalidate(fm.ctx)
+			if err == nil {
+				_, err = handle.Wait(fm.ctx)
+			}
+			if err != nil && !errors.Is(err, context.Canceled) {
 				log.Printf("blocklist refresh: %v", err)
 			}
 		}()
 	}
 	if fm.geoDB != nil {
 		go func() {
-			if _, err := fm.geoDB.Load(fm.ctx, false); err != nil && !errors.Is(err, context.Canceled) {
+			handle, err := fm.geoDB.Revalidate(fm.ctx)
+			if err == nil {
+				_, err = handle.Wait(fm.ctx)
+			}
+			if err != nil && !errors.Is(err, context.Canceled) {
 				log.Printf("geoip refresh: %v", err)
 			}
 		}()

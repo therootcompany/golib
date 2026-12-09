@@ -42,7 +42,6 @@ type GeoIPDB struct {
 	generation atomic.Uint64
 	cancel     context.CancelFunc
 	loadedAt   atomic.Pointer[time.Time]
-	lastErr    atomic.Pointer[error]
 	refresh    cacheable.Refresh
 	local      bool
 }
@@ -127,13 +126,19 @@ func (f *GeoIPDB) Due(ctx context.Context) (bool, error) {
 }
 
 // Revalidate fetches archives when stale and publishes City and ASN together.
-func (f *GeoIPDB) Revalidate(ctx context.Context) (started bool, err error) {
+// It returns the Handle for the run that is or becomes current - the one this
+// call started, or the one already in flight - and nil only when no refresh is
+// due and none is running. Waiting on a nil Handle is a no-op.
+func (f *GeoIPDB) Revalidate(ctx context.Context) (*cacheable.Handle, error) {
 	due, err := f.Due(ctx)
 	if err != nil || !due {
-		return false, err
+		return nil, err
 	}
-	if !f.refresh.Begin() {
-		return false, nil
+	handle := f.refresh.Begin()
+	if handle == nil {
+		// A run is already in flight; hand back its handle so the caller
+		// can wait on it.
+		return f.refresh.Current(), nil
 	}
 	go func() {
 		timeout := f.RefreshTimeout
@@ -144,27 +149,25 @@ func (f *GeoIPDB) Revalidate(ctx context.Context) (started bool, err error) {
 		defer cancel()
 		f.refresh.Finish(f.update(refreshCtx))
 	}()
-	return true, nil
+	return handle, nil
 }
 
-func (f *GeoIPDB) update(ctx context.Context) error {
+func (f *GeoIPDB) update(ctx context.Context) (cacheable.UpdateStatus, error) {
 	generation := f.generation.Load()
-	changed, err := f.Update(ctx)
+	status, err := f.Update(ctx)
 	if err != nil {
-		errCopy := err
-		f.lastErr.Store(&errCopy)
-		return err
+		return cacheable.UpdateUnknown, err
 	}
-	if !changed && f.current.Load() != nil {
-		return nil
+	if status != cacheable.UpdateChanged && f.current.Load() != nil {
+		return status, nil
 	}
 	databases, err := Open(f.Dir)
 	if err != nil {
-		return err
+		return cacheable.UpdateUnknown, err
 	}
 	if f.generation.Load() != generation {
 		_ = databases.Close()
-		return nil
+		return cacheable.UpdateUnchanged, nil
 	}
 	previous := f.current.Swap(databases)
 	if previous != nil {
@@ -172,8 +175,7 @@ func (f *GeoIPDB) update(ctx context.Context) error {
 	}
 	now := time.Now()
 	f.loadedAt.Store(&now)
-	f.lastErr.Store(nil)
-	return nil
+	return cacheable.UpdateChanged, nil
 }
 
 func (f *GeoIPDB) Set(databases *Databases) error {
@@ -200,29 +202,11 @@ func (f *GeoIPDB) Status() cacheable.Status {
 	if t := f.loadedAt.Load(); t != nil {
 		loadedAt = *t
 	}
-	var lastErr error
-	if p := f.lastErr.Load(); p != nil {
-		lastErr = *p
-	}
-	status := cacheable.Status{LoadedAt: loadedAt, HasValue: f.Current() != nil, Refreshing: f.refresh.Running(), LastError: lastErr}
+	status := cacheable.Status{LoadedAt: loadedAt, HasValue: f.Current() != nil}
 	if !loadedAt.IsZero() && f.maxAge > 0 {
 		status.StaleAt = loadedAt.Add(f.maxAge)
 	}
 	return status
-}
-
-// Load returns the newest completed snapshot. A failed refresh keeps the last
-// good snapshot, but is returned to the caller for observability.
-func (f *GeoIPDB) Load(ctx context.Context, wait bool) (*Databases, error) {
-	if _, err := f.Revalidate(ctx); err != nil {
-		return f.Current(), err
-	}
-	if f.Current() == nil || wait {
-		if err := f.refresh.Wait(ctx); err != nil {
-			return f.Current(), err
-		}
-	}
-	return f.Current(), nil
 }
 
 // Start starts at most one optional background revalidation ticker.
@@ -270,27 +254,32 @@ func NewLocalGeoIPDB(dir string) *GeoIPDB {
 	return &GeoIPDB{Dir: dir, local: true, maxAge: time.Hour}
 }
 
-func (f *GeoIPDB) Update(ctx context.Context) (bool, error) {
+func (f *GeoIPDB) Update(ctx context.Context) (cacheable.UpdateStatus, error) {
 	if f.local {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return cacheable.UpdateUnknown, err
 		}
 		if f.Current() != nil {
-			return true, nil
+			return cacheable.UpdateChanged, nil
 		}
 	} else if err := f.ready(); err != nil {
-		return false, err
+		return cacheable.UpdateUnknown, err
 	}
 	updated := false
 	for _, cacher := range f.cachers {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return cacheable.UpdateUnknown, err
 		}
-		u, err := cacher.Update(ctx)
+		status, err := cacher.Update(ctx)
 		if err != nil {
-			return false, err
+			return cacheable.UpdateUnknown, err
 		}
-		updated = updated || u
+		if status == cacheable.UpdateChanged {
+			updated = true
+		}
 	}
-	return updated, nil
+	if updated {
+		return cacheable.UpdateChanged, nil
+	}
+	return cacheable.UpdateUnchanged, nil
 }

@@ -51,7 +51,7 @@ func TestSourceKeepsLastGoodEntriesAfterFailedRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	source.config.RefreshInterval = 0
-	if _, err := source.Load(t.Context(), true); err == nil {
+	if err := loadAndWait(t.Context(), source); err == nil {
 		t.Fatal("invalid refresh unexpectedly succeeded")
 	}
 	if got := source.Current(); got == nil || len(*got) != 1 || (*got)[0] != "192.0.2.1" {

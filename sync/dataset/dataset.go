@@ -9,7 +9,9 @@
 //	s := dataset.NewSet(repo) // *gitshallow.Repo satisfies Upstream
 //	inbound  := dataset.Add(s, func(ctx context.Context) (*ipcohort.Cohort, error) { ... })
 //	outbound := dataset.Add(s, func(ctx context.Context) (*ipcohort.Cohort, error) { ... })
-//	if err := s.Load(ctx, true); err != nil { ... }       // initial populate
+//	handle, err := s.Revalidate(ctx)          // start the populate, keep the handle
+//	if err != nil { ... }
+//	if _, err := handle.Wait(ctx); err != nil { ... } // wait for it, or don't
 //	inbound.Start(ctx, 47*time.Minute)              // optional refresh
 //	current := inbound.Current()                    // lock-free read
 package dataset
@@ -25,28 +27,30 @@ import (
 	"github.com/therootcompany/golib/sync/cacheable"
 )
 
-// Upstream reports whether an upstream source has changed since the last call.
-// Implementations should dedup rapid-fire calls internally (e.g. gitshallow
-// skips redundant pulls within a short window; httpcache uses ETag) and must
-// honor ctx so asynchronous updates can cancel on shutdown.
+// Upstream reports the outcome of one freshness check. Implementations should
+// dedup rapid-fire calls internally (e.g. gitshallow skips redundant pulls
+// within a short window; httpcache uses ETag) and must honor ctx so
+// asynchronous updates can cancel on shutdown.
 type Upstream interface {
-	Update(ctx context.Context) (updated bool, err error)
+	Update(ctx context.Context) (cacheable.UpdateStatus, error)
 }
 
 // UpstreamFunc adapts a plain function to Upstream.
-type UpstreamFunc func(ctx context.Context) (bool, error)
+type UpstreamFunc func(ctx context.Context) (cacheable.UpdateStatus, error)
 
-func (f UpstreamFunc) Update(ctx context.Context) (bool, error) { return f(ctx) }
+func (f UpstreamFunc) Update(ctx context.Context) (cacheable.UpdateStatus, error) { return f(ctx) }
 
 // NopUpstream always reports no update. Use for sets whose source never
 // changes (test fixtures, embedded data).
 type NopUpstream struct{}
 
-func (NopUpstream) Update(ctx context.Context) (bool, error) { return false, nil }
+func (NopUpstream) Update(ctx context.Context) (cacheable.UpdateStatus, error) {
+	return cacheable.UpdateUnchanged, nil
+}
 
 // PollFiles returns a Upstream that stat's the given paths and reports
-// "updated" whenever any file's size or modtime has changed since the last
-// call. The first call always reports updated=true.
+// UpdateChanged whenever any file's size or modtime has changed since the last
+// call. The first call always reports UpdateChanged.
 //
 // Use for Sets whose source is local files that may be edited out of band
 // (e.g. a user-provided --inbound list) — pair with Set.Start to pick up
@@ -66,17 +70,17 @@ type filePoller struct {
 	stats map[string]fileStat
 }
 
-func (p *filePoller) Update(ctx context.Context) (bool, error) {
+func (p *filePoller) Update(ctx context.Context) (cacheable.UpdateStatus, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	changed := false
 	for _, path := range p.paths {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return cacheable.UpdateUnknown, err
 		}
 		info, err := os.Stat(path)
 		if err != nil {
-			return false, err
+			return cacheable.UpdateUnknown, err
 		}
 		cur := fileStat{size: info.Size(), modTime: info.ModTime()}
 		if prev, ok := p.stats[path]; !ok || prev != cur {
@@ -84,7 +88,10 @@ func (p *filePoller) Update(ctx context.Context) (bool, error) {
 			p.stats[path] = cur
 		}
 	}
-	return changed, nil
+	if changed {
+		return cacheable.UpdateChanged, nil
+	}
+	return cacheable.UpdateUnchanged, nil
 }
 
 // Set ties one or more Upstreams to one or more views. A Load call fetches
@@ -134,7 +141,7 @@ func (s *Set) Loaded() bool {
 
 // Due reports whether the set should be revalidated. With RefreshInterval > 0
 // it returns false until StaleAt (loadedAt + RefreshInterval) has passed, so a
-// hot path calling Load(false) does not start a refresh on every request.
+// hot path calling Revalidate does not start a refresh on every request.
 // With RefreshInterval == 0 it always returns true: the upstreams own their
 // own dedup windows (httpcache ETag, gitshallow pull throttling) and a refresh
 // is a cheap "nothing changed" check.
@@ -156,16 +163,24 @@ func (s *Set) Due(ctx context.Context) (bool, error) {
 }
 
 // Revalidate checks whether work is due and starts one asynchronous update.
-// Concurrent calls coalesce onto the same update. The update runs with a
-// detached context bounded by RefreshTimeout (default 5 minutes) so a
-// cancelled caller context does not kill background work.
-func (s *Set) Revalidate(ctx context.Context) (started bool, err error) {
+// Revalidate checks whether work is due and starts one asynchronous update.
+// Concurrent calls coalesce onto the same update. It returns the Handle for the
+// run that is or becomes current - the one this call started, or the one already
+// in flight - and nil only when no refresh is due and none is running. Waiting
+// on a nil Handle is a no-op.
+//
+// The update runs with a detached context bounded by RefreshTimeout (default 5
+// minutes) so a cancelled caller context does not kill background work.
+func (s *Set) Revalidate(ctx context.Context) (*cacheable.Handle, error) {
 	due, err := s.Due(ctx)
 	if err != nil || !due {
-		return false, err
+		return nil, err
 	}
-	if !s.refresh.Begin() {
-		return false, nil
+	handle := s.refresh.Begin()
+	if handle == nil {
+		// A run is already in flight; hand back its handle so the caller
+		// can wait on it.
+		return s.refresh.Current(), nil
 	}
 	go func() {
 		timeout := s.RefreshTimeout
@@ -176,42 +191,47 @@ func (s *Set) Revalidate(ctx context.Context) (started bool, err error) {
 		defer cancel()
 		s.refresh.Finish(s.update(refreshCtx))
 	}()
-	return true, nil
+	return handle, nil
 }
 
-func (s *Set) update(ctx context.Context) error {
+func (s *Set) update(ctx context.Context) (cacheable.UpdateStatus, error) {
 	generation := s.generation.Load()
-	updated := false
+	status := cacheable.UpdateUnchanged
 	for _, f := range s.fetchers {
 		if err := ctx.Err(); err != nil {
-			return err
+			return cacheable.UpdateUnknown, err
 		}
-		u, err := f.Update(ctx)
+		upstream, err := f.Update(ctx)
 		if err != nil {
-			return err
+			return cacheable.UpdateUnknown, err
 		}
-		if u {
-			updated = true
+		if upstream == cacheable.UpdateChanged {
+			status = cacheable.UpdateChanged
 		}
 	}
-	if s.loaded.Load() && !updated {
-		return nil
+	if !s.loaded.Load() {
+		// Nothing has been published yet; preparing the views is the change.
+		status = cacheable.UpdateChanged
+	}
+	if status != cacheable.UpdateChanged {
+		return status, nil
 	}
 	prepared := make([]any, len(s.views))
 	for i, v := range s.views {
 		if err := ctx.Err(); err != nil {
-			return err
+			return cacheable.UpdateUnknown, err
 		}
 		value, err := v.prepare(ctx)
 		if err != nil {
-			return err
+			return cacheable.UpdateUnknown, err
 		}
 		prepared[i] = value
 	}
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
 	if s.generation.Load() != generation {
-		return nil
+		// A manual Set superseded this run; nothing was published.
+		return cacheable.UpdateUnchanged, nil
 	}
 	for i, v := range s.views {
 		v.publish(prepared[i])
@@ -219,20 +239,7 @@ func (s *Set) update(ctx context.Context) error {
 	now := time.Now()
 	s.loadedAt.Store(&now)
 	s.loaded.Store(true)
-	return nil
-}
-
-// Load performs the initial load, or revalidates an already-loaded set. It
-// keeps the last good snapshot when a later revalidation fails.
-func (s *Set) Load(ctx context.Context, wait bool) error {
-	_, err := s.Revalidate(ctx)
-	if err != nil {
-		return err
-	}
-	if !s.loaded.Load() || wait {
-		return s.refresh.Wait(ctx)
-	}
-	return nil
+	return status, nil
 }
 
 // Start starts at most one optional background revalidation ticker.
@@ -315,19 +322,10 @@ func (v *View[T]) Due(ctx context.Context) (bool, error) {
 	return v.set.Due(ctx)
 }
 
-// Revalidate asks the owning set to check its upstreams and returns whether
-// this caller started the refresh.
-func (v *View[T]) Revalidate(ctx context.Context) (bool, error) {
+// Revalidate asks the owning set to check its upstreams and returns the Handle
+// for the run this call started, or nil when no run started.
+func (v *View[T]) Revalidate(ctx context.Context) (*cacheable.Handle, error) {
 	return v.set.Revalidate(ctx)
-}
-
-// Load revalidates the owning set and returns this view's newest snapshot.
-// On refresh failure, the last good snapshot is returned with the error.
-func (v *View[T]) Load(ctx context.Context, wait bool) (*T, error) {
-	if err := v.set.Load(ctx, wait); err != nil {
-		return v.Current(), err
-	}
-	return v.Current(), nil
 }
 
 func (v *View[T]) Set(value *T) error {
@@ -356,7 +354,7 @@ func (v *View[T]) Clear() error {
 // set's RefreshInterval (when set); with a zero interval StaleAt stays zero
 // because freshness is delegated to the upstreams.
 func (v *View[T]) Status() cacheable.Status {
-	status := cacheable.Status{HasValue: v.Current() != nil, Refreshing: v.set.refresh.Running()}
+	status := cacheable.Status{HasValue: v.Current() != nil}
 	if loadedAt := v.loadedAt.Load(); loadedAt != nil {
 		status.LoadedAt = *loadedAt
 		if v.set.RefreshInterval > 0 {

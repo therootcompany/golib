@@ -22,6 +22,7 @@ import (
 
 	"github.com/therootcompany/golib/net/geoip"
 	"github.com/therootcompany/golib/net/httpcache"
+	"github.com/therootcompany/golib/sync/cacheable"
 )
 
 // Replaced by goreleaser / ldflags at build time.
@@ -191,7 +192,7 @@ func main() {
 		cacher.Header = authHeader
 		_, _ = fmt.Fprintf(os.Stderr, "Fetching %s... ", edition)
 		t := time.Now()
-		updated, err := cacher.Update(ctx)
+		status, err := cacher.Update(ctx)
 		if err != nil {
 			_, _ = fmt.Fprintln(os.Stderr)
 			_, _ = fmt.Fprintf(os.Stderr, "error: %s: %v\n", edition, err)
@@ -200,7 +201,7 @@ func main() {
 			continue
 		}
 		state := "fresh"
-		if updated {
+		if status == cacheable.UpdateChanged {
 			state = "updated"
 		}
 		_, _ = fmt.Fprintf(os.Stderr, "%s (%s)\n", time.Since(t).Round(time.Millisecond), state)

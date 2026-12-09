@@ -2,6 +2,7 @@ package ippolicy
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -52,7 +53,7 @@ func TestPolicyKeepsSnapshotAfterFailedRefresh(t *testing.T) {
 	p := New(t.Context(), Config{Whitelist: whitelist, RefreshInterval: time.Nanosecond})
 	defer p.Stop()
 
-	evaluator, err := p.Load(t.Context(), true)
+	evaluator, err := loadAndWait(t.Context(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +63,7 @@ func TestPolicyKeepsSnapshotAfterFailedRefresh(t *testing.T) {
 	if err := os.WriteFile(path, []byte("invalid entry\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	evaluator, err = p.Load(t.Context(), true)
+	evaluator, err = loadAndWait(t.Context(), p)
 	if err == nil {
 		t.Fatal("invalid refresh unexpectedly succeeded")
 	}
@@ -91,7 +92,7 @@ func TestPolicyWhitelistPrecedesBlacklistExtra(t *testing.T) {
 	}
 	p := New(context.Background(), Config{Whitelist: whitelist, BlacklistExtra: blacklistExtra, RefreshInterval: time.Nanosecond})
 	defer p.Stop()
-	evaluator, err := p.Load(context.Background(), true)
+	evaluator, err := loadAndWait(context.Background(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,5 +101,40 @@ func TestPolicyWhitelistPrecedesBlacklistExtra(t *testing.T) {
 	}
 	if evaluator.Evaluate(netip.MustParseAddr("192.0.2.2")) != Blacklisted {
 		t.Fatal("blacklist extra did not block")
+	}
+}
+
+// TestPolicySurfacesDNSFailuresToTheCaller confirms a transient resolve failure
+// still publishes the snapshot and reaches the caller's logger as data.
+func TestPolicySurfacesDNSFailuresToTheCaller(t *testing.T) {
+	dir := t.TempDir()
+	white := filepath.Join(dir, "white.txt")
+	if err := os.WriteFile(white, []byte("a.example.invalid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src, err := iplist.NewIPList(context.Background(), iplist.IPListConfig{Source: white, CacheDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Stop()
+
+	p := New(context.Background(), Config{Whitelist: src, RefreshInterval: time.Nanosecond})
+	defer p.Stop()
+	p.whitelist.resolver = unreachableResolver()
+
+	handle, err := p.Revalidate(context.Background())
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	_, waitErr := handle.Wait(context.Background())
+	if waitErr == nil {
+		t.Fatal("the refresh should report the DNS failure")
+	}
+	var resolveErr *ResolveError
+	if !errors.As(waitErr, &resolveErr) {
+		t.Errorf("Wait err = %v, want a *ResolveError", waitErr)
+	}
+	if p.Current() == nil {
+		t.Error("the snapshot must still publish")
 	}
 }

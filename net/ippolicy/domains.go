@@ -3,8 +3,10 @@ package ippolicy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,14 +23,50 @@ type domainSources struct {
 	domains        []string
 }
 
+// DomainFailure is one domain whose lookup failed during a refresh cycle.
+type DomainFailure struct {
+	Domain string
+	Err    error
+	// Kept is the number of previously resolved addresses retained for the
+	// domain. Zero means there was no prior data to keep.
+	Kept int
+}
+
+// ResolveError aggregates every lookup failure of one refresh cycle, so a
+// caller in package main can report them individually instead of the library
+// logging them.
+type ResolveError struct {
+	Failures []DomainFailure
+}
+
+func (e *ResolveError) Error() string {
+	parts := make([]string, 0, len(e.Failures))
+	for _, f := range e.Failures {
+		parts = append(parts, fmt.Sprintf("resolve %s: %v", f.Domain, f.Err))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// Unwrap lets errors.Is and errors.As reach each individual lookup error.
+func (e *ResolveError) Unwrap() []error {
+	err := make([]error, 0, len(e.Failures))
+	for _, f := range e.Failures {
+		err = append(err, f.Err)
+	}
+	return err
+}
+
 type DomainSet struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	sources  atomic.Pointer[domainSources]
-	resolved atomic.Pointer[map[string][]string]
-	cohort   atomic.Pointer[ipcohort.Cohort]
-	start    sync.Once
-	interval time.Duration
+	ctx        context.Context
+	cancel     context.CancelFunc
+	sources    atomic.Pointer[domainSources]
+	resolved   atomic.Pointer[map[string][]string]
+	cohort     atomic.Pointer[ipcohort.Cohort]
+	resolver   *dnsresolver.Resolver
+	start      sync.Once
+	interval   time.Duration
+	lastErr    atomic.Pointer[error]
+	lastUpdate atomic.Pointer[cacheable.UpdateStatus]
 }
 
 func EmptyDomainSet() *DomainSet {
@@ -69,6 +107,7 @@ func NewDomainSet(ctx context.Context, staticPrefixes []string, domains []string
 	}
 	setCtx, cancel := context.WithCancel(ctx)
 	ds := &DomainSet{ctx: setCtx, cancel: cancel, interval: interval}
+	ds.resolver = dnsresolver.New()
 	ds.sources.Store(&domainSources{
 		staticPrefixes: append([]string(nil), staticPrefixes...),
 		domains:        append([]string(nil), domains...),
@@ -79,11 +118,59 @@ func NewDomainSet(ctx context.Context, staticPrefixes []string, domains []string
 	emptyResolved := make(map[string][]string)
 	ds.resolved.Store(&emptyResolved)
 
-	ds.rebuildCohort()
-
-	log().Info("domain set loaded", "static", commaify(len(staticPrefixes)), "domains", commaify(len(domains)))
+	if err := ds.rebuildCohort(); err != nil {
+		errCopy := err
+		ds.lastErr.Store(&errCopy)
+		status := cacheable.UpdateUnknown
+		ds.lastUpdate.Store(&status)
+	}
 
 	return ds
+}
+
+// Resolver exposes the DNS resolver this set uses, so a caller can inspect or
+// replace it (for example to point at a local resolver).
+func (ds *DomainSet) Resolver() *dnsresolver.Resolver { return ds.resolver }
+
+// LastError reports the error from the most recent refresh cycle, if any.
+func (ds *DomainSet) LastError() error {
+	if p := ds.lastErr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// LastUpdate reports the outcome of the most recent refresh cycle.
+func (ds *DomainSet) LastUpdate() cacheable.UpdateStatus {
+	if p := ds.lastUpdate.Load(); p != nil {
+		return *p
+	}
+	return cacheable.UpdateUnknown
+}
+
+// report records the cycle outcome for LastError and LastUpdate.
+func (ds *DomainSet) report(status cacheable.UpdateStatus, err error) {
+	errCopy := err
+	s := status
+	ds.lastErr.Store(&errCopy)
+	ds.lastUpdate.Store(&s)
+}
+
+// cycle resolves the domains and rebuilds the cohort, joining every failure.
+// It returns the outcome of the attempt: UpdateUnknown if anything failed,
+// UpdateChanged if the published cohort differs from the previous one, otherwise
+// UpdateUnchanged.
+func (ds *DomainSet) cycle(ctx context.Context) (cacheable.UpdateStatus, error) {
+	before := ds.cohort.Load()
+	err := errors.Join(ds.resolveDomains(ctx), ds.rebuildCohort())
+	if err != nil {
+		return cacheable.UpdateUnknown, err
+	}
+	after := ds.cohort.Load()
+	if before == nil || after == nil || before.Size() != after.Size() {
+		return cacheable.UpdateChanged, nil
+	}
+	return cacheable.UpdateUnchanged, nil
 }
 
 func (ds *DomainSet) Replace(staticPrefixes, domains []string) {
@@ -91,8 +178,7 @@ func (ds *DomainSet) Replace(staticPrefixes, domains []string) {
 		staticPrefixes: append([]string(nil), staticPrefixes...),
 		domains:        append([]string(nil), domains...),
 	})
-	ds.resolveDomains(ds.ctx)
-	ds.rebuildCohort()
+	ds.report(ds.cycle(ds.ctx))
 }
 
 var _ cacheable.Tickable = (*DomainSet)(nil)
@@ -129,8 +215,8 @@ func (ds *DomainSet) Contains(addr netip.Addr) bool {
 }
 
 func (ds *DomainSet) refreshLoop(ctx context.Context, interval time.Duration) {
-	ds.resolveDomains(ctx)
-	ds.rebuildCohort()
+	status, err := ds.cycle(ctx)
+	ds.report(status, err)
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -142,22 +228,26 @@ func (ds *DomainSet) refreshLoop(ctx context.Context, interval time.Duration) {
 		case <-ds.ctx.Done():
 			return
 		case <-ticker.C:
-			ds.resolveDomains(ctx)
-			ds.rebuildCohort()
+			status, err := ds.cycle(ctx)
+			ds.report(status, err)
 		}
 	}
 }
 
-func (ds *DomainSet) resolveDomains(ctx context.Context) {
+func (ds *DomainSet) resolveDomains(ctx context.Context) error {
 	sources := ds.sources.Load()
 	if sources == nil || len(sources.domains) == 0 {
-		return
+		return nil
 	}
 
 	prev := *ds.resolved.Load()
 	next := make(map[string][]string, len(sources.domains))
+	var failures []DomainFailure
 
-	resolver := dnsresolver.New()
+	resolver := ds.resolver
+	if resolver == nil {
+		resolver = dnsresolver.New()
+	}
 	for _, domain := range sources.domains {
 		ips, _, err := resolver.LookupIP(ctx, domain)
 
@@ -166,12 +256,13 @@ func (ds *DomainSet) resolveDomains(ctx context.Context) {
 				// A definitive no-such-name result removes old addresses.
 				continue
 			}
-			if old, ok := prev[domain]; ok {
+			// A transient failure keeps the prior addresses; the caller reads it
+			// from LastError.
+			old := prev[domain]
+			if len(old) > 0 {
 				next[domain] = old
-				log().Warn("resolve failed, keeping prior IPs", "domain", domain, "count", len(old), "err", err)
-			} else {
-				log().Warn("resolve failed, no prior data", "domain", domain, "err", err)
 			}
+			failures = append(failures, DomainFailure{Domain: domain, Err: err, Kept: len(old)})
 			continue
 		}
 		if len(ips) == 0 {
@@ -187,13 +278,17 @@ func (ds *DomainSet) resolveDomains(ctx context.Context) {
 	}
 
 	ds.resolved.Store(&next)
+	if len(failures) == 0 {
+		return nil
+	}
+	return &ResolveError{Failures: failures}
 }
 
-func (ds *DomainSet) rebuildCohort() {
+func (ds *DomainSet) rebuildCohort() error {
 	var all []string
 	sources := ds.sources.Load()
 	if sources == nil {
-		return
+		return nil
 	}
 	all = append(all, sources.staticPrefixes...)
 
@@ -206,9 +301,10 @@ func (ds *DomainSet) rebuildCohort() {
 
 	cohort, err := ipcohort.Parse(all)
 	if err != nil {
-		log().Warn("domain set rebuild failed", "err", err)
+		return fmt.Errorf("parse domain cohort: %w", err)
 	}
 	if cohort != nil {
 		ds.cohort.Store(cohort)
 	}
+	return nil
 }

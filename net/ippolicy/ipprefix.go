@@ -28,7 +28,6 @@ type IPPrefixSet struct {
 	start          sync.Once
 	generation     atomic.Uint64
 	loadedAt       atomic.Pointer[time.Time]
-	lastErr        atomic.Pointer[error]
 	interval       time.Duration
 	RefreshTimeout time.Duration
 	refresh        cacheable.Refresh
@@ -82,13 +81,20 @@ func (ps *IPPrefixSet) Due(ctx context.Context) (bool, error) {
 	return !status.HasValue || status.StaleAt.IsZero() || !time.Now().Before(status.StaleAt), nil
 }
 
-func (ps *IPPrefixSet) Revalidate(ctx context.Context) (started bool, err error) {
+// Revalidate refreshes the prefix set when one is due and returns the Handle for
+// the run that is or becomes current - the one this call started, or the one
+// already in flight - and nil only when no refresh is due and none is running.
+// Waiting on a nil Handle is a no-op.
+func (ps *IPPrefixSet) Revalidate(ctx context.Context) (*cacheable.Handle, error) {
 	due, err := ps.Due(ctx)
 	if err != nil || !due {
-		return false, err
+		return nil, err
 	}
-	if !ps.refresh.Begin() {
-		return false, nil
+	handle := ps.refresh.Begin()
+	if handle == nil {
+		// A run is already in flight; hand back its handle so the caller
+		// can wait on it.
+		return ps.refresh.Current(), nil
 	}
 	go func() {
 		timeout := ps.RefreshTimeout
@@ -99,27 +105,26 @@ func (ps *IPPrefixSet) Revalidate(ctx context.Context) (started bool, err error)
 		defer cancel()
 		ps.refresh.Finish(ps.update(refreshCtx))
 	}()
-	return true, nil
+	return handle, nil
 }
 
-func (ps *IPPrefixSet) update(ctx context.Context) error {
+func (ps *IPPrefixSet) update(ctx context.Context) (cacheable.UpdateStatus, error) {
 	generation := ps.generation.Load()
-	cohort, err := ps.reload(ctx)
+	status, cohort, err := ps.reload(ctx)
 	if err != nil {
-		errCopy := err
-		ps.lastErr.Store(&errCopy)
-		return err
+		return cacheable.UpdateUnknown, err
+	}
+	if cohort == nil {
+		// The cached cohort is still valid; nothing was reloaded.
+		return status, nil
 	}
 	if ps.generation.Load() != generation {
-		return nil
+		return cacheable.UpdateUnchanged, nil
 	}
-	if cohort != nil {
-		ps.cohort.Store(cohort)
-	}
+	ps.cohort.Store(cohort)
 	now := time.Now()
 	ps.loadedAt.Store(&now)
-	ps.lastErr.Store(nil)
-	return nil
+	return cacheable.UpdateChanged, nil
 }
 
 func (ps *IPPrefixSet) Set(cohort *ipcohort.Cohort) error {
@@ -143,27 +148,11 @@ func (ps *IPPrefixSet) Status() cacheable.Status {
 	if t := ps.loadedAt.Load(); t != nil {
 		loadedAt = *t
 	}
-	var lastErr error
-	if p := ps.lastErr.Load(); p != nil {
-		lastErr = *p
-	}
-	status := cacheable.Status{LoadedAt: loadedAt, HasValue: ps.Current() != nil, Refreshing: ps.refresh.Running(), LastError: lastErr}
+	status := cacheable.Status{LoadedAt: loadedAt, HasValue: ps.Current() != nil}
 	if !loadedAt.IsZero() {
 		status.StaleAt = loadedAt.Add(ps.interval)
 	}
 	return status
-}
-
-func (ps *IPPrefixSet) Load(ctx context.Context, wait bool) (*ipcohort.Cohort, error) {
-	if _, err := ps.Revalidate(ctx); err != nil {
-		return ps.Current(), err
-	}
-	if ps.Current() == nil || wait {
-		if err := ps.refresh.Wait(ctx); err != nil {
-			return ps.Current(), err
-		}
-	}
-	return ps.Current(), nil
 }
 
 func (ps *IPPrefixSet) Start(ctx context.Context, interval time.Duration) {
@@ -181,9 +170,7 @@ func (ps *IPPrefixSet) Start(ctx context.Context, interval time.Duration) {
 				case <-ps.ctx.Done():
 					return
 				case <-ticker.C:
-					if _, err := ps.Revalidate(ps.ctx); err != nil {
-						log().Warn("prefix set reload failed", "err", err)
-					}
+					_, _ = ps.Revalidate(ps.ctx)
 				}
 			}
 		}()
@@ -215,10 +202,10 @@ func (ps *IPPrefixSet) Contains(addr netip.Addr) bool {
 	return cohort.ContainsAddr(addr)
 }
 
-func (ps *IPPrefixSet) reload(ctx context.Context) (*ipcohort.Cohort, error) {
-	updated, err := ps.repo.Update(ctx)
+func (ps *IPPrefixSet) reload(ctx context.Context) (cacheable.UpdateStatus, *ipcohort.Cohort, error) {
+	status, err := ps.repo.Update(ctx)
 	if err != nil {
-		return nil, err
+		return cacheable.UpdateUnknown, nil, err
 	}
 
 	paths := make([]string, len(ps.files))
@@ -226,24 +213,22 @@ func (ps *IPPrefixSet) reload(ctx context.Context) (*ipcohort.Cohort, error) {
 		paths[i] = ps.repo.FilePath(f)
 	}
 
-	if cachedCohortValid(updated, ps.cohort.Load(), paths) {
-		return nil, nil
+	if cachedCohortValid(status, ps.cohort.Load(), paths) {
+		return status, nil, nil
 	}
 
 	cohort, err := ipcohort.LoadFiles(paths...)
 	if err != nil {
-		return nil, fmt.Errorf("load files: %w", err)
+		return cacheable.UpdateUnknown, nil, fmt.Errorf("load files: %w", err)
 	}
-
-	log().Info("prefix set loaded", "entries", commaify(cohort.Size()))
-	return cohort, nil
+	return cacheable.UpdateChanged, cohort, nil
 }
 
 // cachedCohortValid reports whether the current cohort can be reused
 // without reloading from disk: the repo was not updated, the cohort is
 // non-nil and non-empty, and all data files are present.
-func cachedCohortValid(updated bool, cohort *ipcohort.Cohort, paths []string) bool {
-	return !updated && cohort != nil && cohort.Size() > 0 && filesPresent(paths)
+func cachedCohortValid(status cacheable.UpdateStatus, cohort *ipcohort.Cohort, paths []string) bool {
+	return status != cacheable.UpdateChanged && cohort != nil && cohort.Size() > 0 && filesPresent(paths)
 }
 
 func filesPresent(paths []string) bool {

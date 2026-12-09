@@ -8,18 +8,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/therootcompany/golib/sync/cacheable"
 	"github.com/therootcompany/golib/sync/dataset"
 )
 
 type countUpdater struct {
-	calls   atomic.Int32
-	updated bool
-	err     error
+	calls  atomic.Int32
+	status cacheable.UpdateStatus
+	err    error
 }
 
-func (f *countUpdater) Update(_ context.Context) (bool, error) {
+func (f *countUpdater) Update(_ context.Context) (cacheable.UpdateStatus, error) {
 	f.calls.Add(1)
-	return f.updated, f.err
+	return f.status, f.err
 }
 
 func TestSet_LoadPopulatesAllViews(t *testing.T) {
@@ -38,7 +39,7 @@ func TestSet_LoadPopulatesAllViews(t *testing.T) {
 		return &v, nil
 	})
 
-	if err := g.Load(t.Context(), true); err != nil {
+	if err := loadAndWait(t.Context(), g); err != nil {
 		t.Fatal(err)
 	}
 	if f.calls.Load() != 1 {
@@ -56,7 +57,7 @@ func TestSet_LoadPopulatesAllViews(t *testing.T) {
 }
 
 func TestSet_SecondLoadSkipsUnchanged(t *testing.T) {
-	f := &countUpdater{updated: false}
+	f := &countUpdater{}
 	g := dataset.NewSet(f)
 	calls := 0
 	dataset.Add(g, func(_ context.Context) (*string, error) {
@@ -64,13 +65,13 @@ func TestSet_SecondLoadSkipsUnchanged(t *testing.T) {
 		v := "x"
 		return &v, nil
 	})
-	if err := g.Load(t.Context(), true); err != nil {
+	if err := loadAndWait(t.Context(), g); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 1 {
 		t.Fatalf("initial load ran loader %d times, want 1", calls)
 	}
-	if err := g.Load(t.Context(), true); err != nil {
+	if err := loadAndWait(t.Context(), g); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 1 {
@@ -79,17 +80,17 @@ func TestSet_SecondLoadSkipsUnchanged(t *testing.T) {
 }
 
 func TestSet_LoadOnUpdateSwaps(t *testing.T) {
-	f := &countUpdater{updated: true}
+	f := &countUpdater{status: cacheable.UpdateChanged}
 	g := dataset.NewSet(f)
 	n := 0
 	v := dataset.Add(g, func(_ context.Context) (*int, error) {
 		n++
 		return &n, nil
 	})
-	if err := g.Load(t.Context(), true); err != nil {
+	if err := loadAndWait(t.Context(), g); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.Load(t.Context(), true); err != nil {
+	if err := loadAndWait(t.Context(), g); err != nil {
 		t.Fatal(err)
 	}
 	if got := v.Current(); got == nil || *got != 2 {
@@ -104,7 +105,7 @@ func TestSet_FetchError(t *testing.T) {
 		s := "x"
 		return &s, nil
 	})
-	if err := g.Load(t.Context(), true); err == nil {
+	if err := loadAndWait(t.Context(), g); err == nil {
 		t.Error("expected fetch error")
 	}
 }
@@ -114,7 +115,7 @@ func TestSet_LoaderError(t *testing.T) {
 	dataset.Add(g, func(_ context.Context) (*string, error) {
 		return nil, errors.New("parse fail")
 	})
-	if err := g.Load(t.Context(), true); err == nil {
+	if err := loadAndWait(t.Context(), g); err == nil {
 		t.Error("expected loader error")
 	}
 }
@@ -132,11 +133,11 @@ func TestPollFiles(t *testing.T) {
 
 	p := dataset.PollFiles(a, b)
 
-	if u, err := p.Update(t.Context()); err != nil || !u {
-		t.Fatalf("first Fetch: updated=%v err=%v, want true/nil", u, err)
+	if status, err := p.Update(t.Context()); err != nil || status != cacheable.UpdateChanged {
+		t.Fatalf("first Fetch: status=%v err=%v, want changed/nil", status, err)
 	}
-	if u, err := p.Update(t.Context()); err != nil || u {
-		t.Fatalf("unchanged Fetch: updated=%v err=%v, want false/nil", u, err)
+	if status, err := p.Update(t.Context()); err != nil || status != cacheable.UpdateUnchanged {
+		t.Fatalf("unchanged Fetch: status=%v err=%v, want unchanged/nil", status, err)
 	}
 
 	// Bump mtime + change contents on b.
@@ -147,16 +148,16 @@ func TestPollFiles(t *testing.T) {
 	if err := os.Chtimes(b, future, future); err != nil {
 		t.Fatal(err)
 	}
-	if u, err := p.Update(t.Context()); err != nil || !u {
-		t.Errorf("after change: updated=%v err=%v, want true/nil", u, err)
+	if status, err := p.Update(t.Context()); err != nil || status != cacheable.UpdateChanged {
+		t.Errorf("after change: status=%v err=%v, want changed/nil", status, err)
 	}
-	if u, err := p.Update(t.Context()); err != nil || u {
-		t.Errorf("steady Fetch: updated=%v err=%v, want false/nil", u, err)
+	if status, err := p.Update(t.Context()); err != nil || status != cacheable.UpdateUnchanged {
+		t.Errorf("steady Fetch: status=%v err=%v, want unchanged/nil", status, err)
 	}
 }
 
 func TestSet_DueGatesRevalidateByInterval(t *testing.T) {
-	f := &countUpdater{updated: false}
+	f := &countUpdater{}
 	s := dataset.NewSet(f)
 	s.RefreshInterval = 30 * time.Millisecond
 	dataset.Add(s, func(_ context.Context) (*int, error) {
@@ -164,7 +165,7 @@ func TestSet_DueGatesRevalidateByInterval(t *testing.T) {
 		return &n, nil
 	})
 
-	if err := s.Load(t.Context(), true); err != nil {
+	if err := loadAndWait(t.Context(), s); err != nil {
 		t.Fatal(err)
 	}
 	first := f.calls.Load()
@@ -174,9 +175,9 @@ func TestSet_DueGatesRevalidateByInterval(t *testing.T) {
 
 	// Within the interval, Revalidate must not start a refresh.
 	for range 3 {
-		if started, err := s.Revalidate(t.Context()); err != nil {
+		if handle, err := s.Revalidate(t.Context()); err != nil {
 			t.Fatalf("Revalidate: %v", err)
-		} else if started {
+		} else if handle != nil {
 			t.Error("Revalidate started work before StaleAt")
 		}
 	}
@@ -186,13 +187,15 @@ func TestSet_DueGatesRevalidateByInterval(t *testing.T) {
 
 	// After the interval elapses, Revalidate starts a refresh.
 	time.Sleep(35 * time.Millisecond)
-	if started, err := s.Revalidate(t.Context()); err != nil {
+	handle, err := s.Revalidate(t.Context())
+	if err != nil {
 		t.Fatalf("Revalidate after stale: %v", err)
-	} else if !started {
+	}
+	if handle == nil {
 		t.Error("Revalidate should start work after StaleAt")
 	}
-	if err := s.Load(t.Context(), true); err != nil {
-		t.Fatal(err)
+	if _, err := handle.Wait(t.Context()); err != nil {
+		t.Fatalf("wait: %v", err)
 	}
 	if f.calls.Load() != first+1 {
 		t.Errorf("upstream checked %d times after stale, want %d", f.calls.Load(), first+1)
@@ -200,35 +203,37 @@ func TestSet_DueGatesRevalidateByInterval(t *testing.T) {
 }
 
 func TestSet_DueAlwaysTrueWithoutInterval(t *testing.T) {
-	f := &countUpdater{updated: false}
+	f := &countUpdater{}
 	s := dataset.NewSet(f) // RefreshInterval == 0
 	dataset.Add(s, func(_ context.Context) (*int, error) {
 		n := 1
 		return &n, nil
 	})
-	if err := s.Load(t.Context(), true); err != nil {
+	if err := loadAndWait(t.Context(), s); err != nil {
 		t.Fatal(err)
 	}
 	// With no interval, every Revalidate is due and starts a refresh (coalesced
 	// if one is already running). Upstreams own their own dedup.
-	if started, err := s.Revalidate(t.Context()); err != nil {
+	handle, err := s.Revalidate(t.Context())
+	if err != nil {
 		t.Fatalf("Revalidate: %v", err)
-	} else if !started {
+	}
+	if handle == nil {
 		t.Error("Revalidate should start with zero interval")
 	}
-	if err := s.Load(t.Context(), true); err != nil {
-		t.Fatal(err)
+	if _, err := handle.Wait(t.Context()); err != nil {
+		t.Fatalf("wait: %v", err)
 	}
 }
 
 func TestSet_ClearStopsTicker(t *testing.T) {
-	f := &countUpdater{updated: true}
+	f := &countUpdater{status: cacheable.UpdateChanged}
 	s := dataset.NewSet(f)
 	v := dataset.Add(s, func(_ context.Context) (*int, error) {
 		n := 1
 		return &n, nil
 	})
-	if err := s.Load(t.Context(), true); err != nil {
+	if err := loadAndWait(t.Context(), s); err != nil {
 		t.Fatal(err)
 	}
 
@@ -263,7 +268,7 @@ func TestSet_ClearIsIdempotent(t *testing.T) {
 		s := "x"
 		return &s, nil
 	})
-	if err := s.Load(t.Context(), true); err != nil {
+	if err := loadAndWait(t.Context(), s); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Clear(); err != nil {
@@ -272,7 +277,7 @@ func TestSet_ClearIsIdempotent(t *testing.T) {
 	if err := s.Clear(); err != nil {
 		t.Error("second Clear should be a no-op")
 	}
-	if err := s.Load(t.Context(), true); err != nil {
+	if err := loadAndWait(t.Context(), s); err != nil {
 		t.Fatalf("Load after Clear: %v", err)
 	}
 }
@@ -283,7 +288,7 @@ func TestSet_ClearThenLoadRepublishes(t *testing.T) {
 		n := 42
 		return &n, nil
 	})
-	if err := s.Load(t.Context(), true); err != nil {
+	if err := loadAndWait(t.Context(), s); err != nil {
 		t.Fatal(err)
 	}
 	if v.Current() == nil || *v.Current() != 42 {
@@ -298,7 +303,7 @@ func TestSet_ClearThenLoadRepublishes(t *testing.T) {
 	// After Clear, Load must repopulate the view even when the upstream
 	// reports no change (NopUpstream returns false). Previously, loaded
 	// stayed true after Clear, so update skipped reloading.
-	if err := s.Load(t.Context(), true); err != nil {
+	if err := loadAndWait(t.Context(), s); err != nil {
 		t.Fatalf("Load after Clear: %v", err)
 	}
 	if v.Current() == nil {
@@ -315,7 +320,7 @@ func TestSet_ClearNilsViews(t *testing.T) {
 		n := 42
 		return &n, nil
 	})
-	if err := s.Load(t.Context(), true); err != nil {
+	if err := loadAndWait(t.Context(), s); err != nil {
 		t.Fatal(err)
 	}
 	if v.Current() == nil || *v.Current() != 42 {
@@ -340,7 +345,7 @@ func TestSet_AddAfterLoadPanic(t *testing.T) {
 		s := "x"
 		return &s, nil
 	})
-	if err := s.Load(t.Context(), true); err != nil {
+	if err := loadAndWait(t.Context(), s); err != nil {
 		t.Fatal(err)
 	}
 	dataset.Add(s, func(_ context.Context) (*string, error) {
@@ -360,7 +365,7 @@ func TestSet_AddInitialAfterLoadPanic(t *testing.T) {
 		s := "x"
 		return &s, nil
 	})
-	if err := s.Load(t.Context(), true); err != nil {
+	if err := loadAndWait(t.Context(), s); err != nil {
 		t.Fatal(err)
 	}
 	var x string

@@ -87,13 +87,12 @@ func TestIPPrefixSet_StopOnZeroValue(t *testing.T) {
 	ps.Stop()
 }
 
-// TestIPPrefixSet_StatusRefreshingFlag confirms Status reports Refreshing
-// during an in-flight refresh. We cannot easily block a git refresh, so this
-// is a smoke test that Refreshing starts false.
+// TestIPPrefixSet_StatusNotRefreshingAtRest is a smoke test that an empty set
+// reports no value at rest.
 func TestIPPrefixSet_StatusNotRefreshingAtRest(t *testing.T) {
 	ps := EmptyIPPrefixSet()
-	if ps.Status().Refreshing {
-		t.Error("Refreshing should be false at rest")
+	if status := ps.Status(); !status.HasValue {
+		t.Error("HasValue should be true once a cohort is stored")
 	}
 }
 

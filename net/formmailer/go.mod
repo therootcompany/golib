@@ -26,3 +26,12 @@ require (
 	golang.org/x/sys v0.45.0 // indirect
 	golang.org/x/tools v0.39.0 // indirect
 )
+
+replace (
+	github.com/therootcompany/golib/net/geoip => ../geoip
+	github.com/therootcompany/golib/net/gitshallow => ../gitshallow
+	github.com/therootcompany/golib/net/httpcache => ../httpcache
+	github.com/therootcompany/golib/net/iplist => ../iplist
+	github.com/therootcompany/golib/net/ippolicy => ../ippolicy
+	github.com/therootcompany/golib/sync/cacheable => ../../sync/cacheable
+)

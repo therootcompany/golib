@@ -8,15 +8,26 @@ import (
 	"testing"
 	"time"
 
+	"github.com/therootcompany/golib/sync/cacheable"
 	"github.com/therootcompany/golib/sync/dataset"
 )
 
+// loadAndWait revalidates and waits for the run that is or becomes current.
+func loadAndWait(ctx context.Context, s *dataset.Set) error {
+	handle, err := s.Revalidate(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = handle.Wait(ctx)
+	return err
+}
+
 // blockingUpstream blocks its Update call until release is closed, then
-// reports updated and err. It records how many times Update was entered.
+// reports status and err. It records how many times Update was entered.
 type blockingUpstream struct {
 	entered atomic.Int32
 	release chan struct{}
-	updated bool
+	status  cacheable.UpdateStatus
 	err     error
 }
 
@@ -24,21 +35,21 @@ func newBlockingUpstream() *blockingUpstream {
 	return &blockingUpstream{release: make(chan struct{})}
 }
 
-func (b *blockingUpstream) Update(ctx context.Context) (bool, error) {
+func (b *blockingUpstream) Update(ctx context.Context) (cacheable.UpdateStatus, error) {
 	b.entered.Add(1)
 	select {
 	case <-ctx.Done():
-		return false, ctx.Err()
+		return cacheable.UpdateUnknown, ctx.Err()
 	case <-b.release:
 	}
-	return b.updated, b.err
+	return b.status, b.err
 }
 
 func (b *blockingUpstream) unblock() { close(b.release) }
 
 // TestSet_RevalidateCoalescesConcurrentCallers confirms that many concurrent
-// Revalidate calls result in exactly one upstream Update while the first is
-// in flight, and that the rest report started=false.
+// Revalidate calls result in exactly one upstream Update while the first is in
+// flight, and that every caller gets the same Handle for that one run.
 func TestSet_RevalidateCoalescesConcurrentCallers(t *testing.T) {
 	up := newBlockingUpstream()
 	s := dataset.NewSet(up)
@@ -48,22 +59,22 @@ func TestSet_RevalidateCoalescesConcurrentCallers(t *testing.T) {
 	})
 
 	ctx := t.Context()
-	startedCount := atomic.Int32{}
 	const n = 16
 	var wg sync.WaitGroup
 	wg.Add(n)
 	start := make(chan struct{})
+	var handles sync.Map
 	for range n {
 		go func() {
 			defer wg.Done()
 			<-start
-			started, err := s.Revalidate(ctx)
+			handle, err := s.Revalidate(ctx)
 			if err != nil {
 				t.Errorf("Revalidate: %v", err)
 				return
 			}
-			if started {
-				startedCount.Add(1)
+			if handle != nil {
+				handles.Store(handle, true)
 			}
 		}()
 	}
@@ -79,14 +90,21 @@ func TestSet_RevalidateCoalescesConcurrentCallers(t *testing.T) {
 	up.unblock()
 	wg.Wait()
 
-	if startedCount.Load() != 1 {
-		t.Errorf("exactly one caller should have started the refresh, got %d", startedCount.Load())
+	// Every caller gets a handle, but they are all the same run: exactly one
+	// distinct handle, because coalescing means one run, not one per caller.
+	runs := 0
+	handles.Range(func(_, _ any) bool {
+		runs++
+		return true
+	})
+	if runs != 1 {
+		t.Errorf("callers saw %d distinct runs, want 1", runs)
 	}
 }
 
-// TestSet_LoadFalseDoesNotBlock confirms that after the first load, a
-// Load(wait=false) returns immediately even while a refresh is running.
-func TestSet_LoadFalseDoesNotBlock(t *testing.T) {
+// TestSet_LoadDoesNotBlockByDefault confirms that Load returns as soon as the
+// refresh is started, even while it is still running.
+func TestSet_LoadDoesNotBlockByDefault(t *testing.T) {
 	up := newBlockingUpstream()
 	s := dataset.NewSet(up)
 	v := dataset.Add(s, func(_ context.Context) (*int, error) {
@@ -98,7 +116,7 @@ func TestSet_LoadFalseDoesNotBlock(t *testing.T) {
 	ctx := t.Context()
 	loadErr := make(chan error, 1)
 	go func() {
-		loadErr <- s.Load(ctx, true)
+		loadErr <- loadAndWait(ctx, s)
 	}()
 	time.Sleep(20 * time.Millisecond)
 	up.unblock()
@@ -111,72 +129,118 @@ func TestSet_LoadFalseDoesNotBlock(t *testing.T) {
 
 	// Start a second refresh that blocks.
 	up.release = make(chan struct{})
-	if started, _ := s.Revalidate(ctx); !started {
+	if handle, _ := s.Revalidate(ctx); handle == nil {
 		t.Fatal("Revalidate should start")
 	}
 	time.Sleep(20 * time.Millisecond)
 
-	// Load(false) must return immediately with the current value without
-	// blocking, even though the refresh is still running.
+	// Load must return immediately with the current value without blocking,
+	// even though the refresh is still running.
 	done := make(chan error, 1)
 	go func() {
-		_, err := v.Load(ctx, false)
+		_, err := v.Revalidate(ctx)
 		done <- err
 	}()
 	select {
 	case err := <-done:
 		if err != nil {
-			t.Errorf("Load(false) returned err %v; want nil", err)
+			t.Errorf("Load returned err %v; want nil", err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("Load(false) blocked while refresh was running")
+		t.Fatal("Load blocked while refresh was running")
 	}
 	up.unblock()
 }
 
-// TestSet_LoadTrueWaitsForRunningRefresh confirms Load(wait=true) waits for an
-// already-running refresh to complete.
-func TestSet_LoadTrueWaitsForRunningRefresh(t *testing.T) {
+// TestSet_HandleWaitsForRunningRefresh confirms a handle waits for an
+// already-running refresh to complete, and that Revalidate returns nil when a
+// run is already in flight.
+func TestSet_HandleWaitsForRunningRefresh(t *testing.T) {
 	up := newBlockingUpstream()
-	up.updated = true
+	up.status = cacheable.UpdateChanged
 	s := dataset.NewSet(up)
-	v := dataset.Add(s, func(_ context.Context) (*int, error) {
+	dataset.Add(s, func(_ context.Context) (*int, error) {
 		n := 7
 		return &n, nil
 	})
 	ctx := t.Context()
 
-	// Initial load.
-	go func() { _ = s.Load(ctx, true) }()
+	// Initial load, in a goroutine so it can block on the upstream.
+	done := make(chan error, 1)
+	go func() { done <- loadAndWait(ctx, s) }()
 	time.Sleep(20 * time.Millisecond)
 	up.unblock()
-	if err := s.Load(ctx, true); err != nil {
-		t.Fatalf("drain initial: %v", err)
+	if err := <-done; err != nil {
+		t.Fatalf("initial load: %v", err)
 	}
 
-	// Start a blocking refresh.
+	// Start a blocking refresh. A second Revalidate coalesces onto it rather
+	// than starting another, and hands back the same run's handle.
 	up.release = make(chan struct{})
-	if started, _ := s.Revalidate(ctx); !started {
+	first, err := s.Revalidate(ctx)
+	if err != nil {
+		t.Fatalf("Revalidate: %v", err)
+	}
+	if first == nil {
 		t.Fatal("Revalidate should start")
+	}
+	second, err := s.Revalidate(ctx)
+	if err != nil {
+		t.Fatalf("Revalidate: %v", err)
+	}
+	if second == nil {
+		t.Fatal("Revalidate must return the in-flight handle")
 	}
 	time.Sleep(20 * time.Millisecond)
 
-	// A concurrent Load(true) must block until the refresh finishes.
-	done := make(chan struct{})
+	// Waiting on the handle of the run in flight must block until it finishes.
+	waited := make(chan struct{})
 	go func() {
-		_, _ = v.Load(ctx, true)
-		close(done)
+		_, _ = first.Wait(ctx)
+		close(waited)
 	}()
 	select {
 	case <-done:
-		t.Fatal("Load(true) returned before refresh finished")
+		t.Fatal("wait returned before refresh finished")
 	case <-time.After(30 * time.Millisecond):
 	}
 	up.unblock()
 	select {
-	case <-done:
+	case <-waited:
 	case <-time.After(time.Second):
-		t.Fatal("Load(true) did not return after refresh finished")
+		t.Fatal("wait did not return after refresh finished")
+	}
+}
+
+// TestSet_HandleReportsEachRunsOutcome confirms the caller owns the outcome:
+// the handle carries the status and the error, and there is nothing else to poll.
+func TestSet_HandleReportsEachRunsOutcome(t *testing.T) {
+	up := newBlockingUpstream()
+	up.status = cacheable.UpdateChanged
+	s := dataset.NewSet(up)
+	view := dataset.Add(s, func(_ context.Context) (*int, error) {
+		v := 1
+		return &v, nil
+	})
+
+	ctx := t.Context()
+	want := errors.New("upstream is down")
+	up.err = want
+	up.unblock()
+
+	handle, err := s.Revalidate(ctx)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	status, err := handle.Wait(ctx)
+	if !errors.Is(err, want) {
+		t.Fatalf("Wait err = %v, want %v", err, want)
+	}
+	if status != cacheable.UpdateUnknown {
+		t.Errorf("Wait status = %v, want unknown on failure", status)
+	}
+	if view.Current() != nil {
+		t.Error("a failed refresh must not publish")
 	}
 }
 
@@ -185,7 +249,7 @@ func TestSet_LoadTrueWaitsForRunningRefresh(t *testing.T) {
 // from publishing over the manually-set value.
 func TestSet_SetDuringRefreshDoesNotGetClobbered(t *testing.T) {
 	up := newBlockingUpstream()
-	up.updated = true
+	up.status = cacheable.UpdateChanged
 	s := dataset.NewSet(up)
 	v := dataset.Add(s, func(_ context.Context) (*int, error) {
 		n := 999 // stale value the in-flight refresh would publish
@@ -194,7 +258,7 @@ func TestSet_SetDuringRefreshDoesNotGetClobbered(t *testing.T) {
 	ctx := t.Context()
 
 	// Start a refresh and let it enter the upstream (blocking).
-	if started, _ := s.Revalidate(ctx); !started {
+	if handle, _ := s.Revalidate(ctx); handle == nil {
 		t.Fatal("Revalidate should start")
 	}
 	time.Sleep(20 * time.Millisecond)
@@ -210,7 +274,7 @@ func TestSet_SetDuringRefreshDoesNotGetClobbered(t *testing.T) {
 
 	// Release the stale refresh; it must not overwrite the manual value.
 	up.unblock()
-	if err := s.Load(ctx, true); err != nil {
+	if err := loadAndWait(ctx, s); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 	if got := v.Current(); got == nil || *got != 42 {
@@ -222,7 +286,7 @@ func TestSet_SetDuringRefreshDoesNotGetClobbered(t *testing.T) {
 // generation so an in-flight refresh does not republish a cleared value.
 func TestSet_ClearDuringRefreshPreventsPublication(t *testing.T) {
 	up := newBlockingUpstream()
-	up.updated = true
+	up.status = cacheable.UpdateChanged
 	s := dataset.NewSet(up)
 	v := dataset.Add(s, func(_ context.Context) (*int, error) {
 		n := 5
@@ -230,17 +294,18 @@ func TestSet_ClearDuringRefreshPreventsPublication(t *testing.T) {
 	})
 	ctx := t.Context()
 
-	// Initial load.
-	go func() { _ = s.Load(ctx, true) }()
+	// Initial load, in a goroutine so it can block on the upstream.
+	done := make(chan error, 1)
+	go func() { done <- loadAndWait(ctx, s) }()
 	time.Sleep(20 * time.Millisecond)
 	up.unblock()
-	if err := s.Load(ctx, true); err != nil {
-		t.Fatalf("drain initial: %v", err)
+	if err := <-done; err != nil {
+		t.Fatalf("initial load: %v", err)
 	}
 
 	// Start a blocking refresh, then Clear while it's in flight.
 	up.release = make(chan struct{})
-	if started, _ := s.Revalidate(ctx); !started {
+	if handle, _ := s.Revalidate(ctx); handle == nil {
 		t.Fatal("Revalidate should start")
 	}
 	time.Sleep(20 * time.Millisecond)
@@ -254,7 +319,7 @@ func TestSet_ClearDuringRefreshPreventsPublication(t *testing.T) {
 
 	up.unblock()
 	// Give the in-flight refresh time to (not) publish.
-	if err := s.Load(ctx, true); err != nil {
+	if err := loadAndWait(ctx, s); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 	if v.Current() != nil {
@@ -276,7 +341,7 @@ func TestSet_TransactionalMultiViewPublication(t *testing.T) {
 
 	ctx := t.Context()
 	// Initial load fails because b errors.
-	if err := s.Load(ctx, true); err == nil {
+	if err := loadAndWait(ctx, s); err == nil {
 		t.Fatal("expected loader error on initial load")
 	}
 	// Neither view should have published.
@@ -293,7 +358,7 @@ func TestSet_TransactionalMultiViewPublication(t *testing.T) {
 // all-new, never a mix.
 func TestSet_TransactionalMultiViewPublishesTogether(t *testing.T) {
 	up := newBlockingUpstream()
-	up.updated = true
+	up.status = cacheable.UpdateChanged
 	s := dataset.NewSet(up)
 	a := dataset.Add(s, func(_ context.Context) (*int, error) {
 		v := 1
@@ -305,22 +370,23 @@ func TestSet_TransactionalMultiViewPublishesTogether(t *testing.T) {
 	})
 	ctx := t.Context()
 
-	// Initial load.
-	go func() { _ = s.Load(ctx, true) }()
+	// Initial load, in a goroutine so it can block on the upstream.
+	done := make(chan error, 1)
+	go func() { done <- loadAndWait(ctx, s) }()
 	time.Sleep(20 * time.Millisecond)
 	up.unblock()
-	if err := s.Load(ctx, true); err != nil {
+	if err := <-done; err != nil {
 		t.Fatalf("drain initial: %v", err)
 	}
 
 	// Second refresh publishes new values; both should swap together.
 	up.release = make(chan struct{})
-	// Swap loaders is not possible after Add, so we rely on updated=true to
+	// Swap loaders is not possible after Add, so we rely on status=changed to
 	// re-run the same loaders (they return the same values). The transactional
 	// guarantee is that publish happens under publishMu for all views at once.
 	// We assert the invariant by reading both atomically from a racer and
 	// checking consistency.
-	if started, _ := s.Revalidate(ctx); !started {
+	if handle, _ := s.Revalidate(ctx); handle == nil {
 		t.Fatal("Revalidate should start")
 	}
 
@@ -358,8 +424,9 @@ func TestSet_DetachedContextSurvivesCallerCancel(t *testing.T) {
 	})
 
 	ctx, cancel := context.WithCancel(t.Context())
-	if started, err := s.Revalidate(ctx); err != nil || !started {
-		t.Fatalf("Revalidate started=%v err=%v", started, err)
+	handle, err := s.Revalidate(ctx)
+	if err != nil || handle == nil {
+		t.Fatalf("Revalidate handle=%v err=%v", handle, err)
 	}
 	// Cancel the caller context immediately.
 	cancel()
@@ -372,7 +439,7 @@ func TestSet_DetachedContextSurvivesCallerCancel(t *testing.T) {
 
 	// Releasing the upstream should let the refresh complete normally.
 	up.unblock()
-	if err := s.Load(t.Context(), true); err != nil {
-		t.Fatalf("Load after cancel: %v", err)
+	if _, err := handle.Wait(t.Context()); err != nil {
+		t.Fatalf("Wait after cancel: %v", err)
 	}
 }

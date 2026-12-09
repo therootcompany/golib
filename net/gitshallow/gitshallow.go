@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/therootcompany/golib/sync/cacheable"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -221,18 +222,22 @@ func (r *Repo) gc(ctx context.Context) error {
 	return err
 }
 
-// Fetch clones the repo if missing, pulls otherwise, and conditionally runs
-// GC based on GCInterval. Returns whether HEAD changed. Implements Upstream.
-// Safe to call concurrently — concurrent callers share a single in-flight
-// fetch (via singleflight) and all receive the same result. To force a
-// pull regardless of MaxAge, set MaxAge=-1 before calling.
-func (r *Repo) Update(ctx context.Context) (updated bool, err error) {
+// Update clones the repo if missing, pulls otherwise, and conditionally runs
+// GC based on GCInterval. It reports the outcome of the attempt: skipped when
+// the MaxAge window is still fresh, unchanged when the fetch ran and HEAD did
+// not move, changed when HEAD moved, and unknown together with a non-nil
+// error. Implements dataset.Upstream.
+//
+// Safe to call concurrently - concurrent callers share a single in-flight
+// fetch (via singleflight) and all receive the same result. To force a pull
+// regardless of MaxAge, set MaxAge=-1 before calling.
+func (r *Repo) Update(ctx context.Context) (cacheable.UpdateStatus, error) {
 	// MaxAge: file-mtime gate (FETCH_HEAD is rewritten on every successful
 	// fetch, so its mtime is "last time we talked to the remote").
 	if maxAge := r.effectiveMaxAge(); maxAge > 0 {
 		if info, err := os.Stat(filepath.Join(r.Path, ".git", "FETCH_HEAD")); err == nil {
 			if time.Since(info.ModTime()) < maxAge {
-				return false, nil
+				return cacheable.UpdateSkipped, nil
 			}
 		}
 	}
@@ -241,9 +246,12 @@ func (r *Repo) Update(ctx context.Context) (updated bool, err error) {
 		return r.fetch(ctx)
 	})
 	if err != nil {
-		return false, err
+		return cacheable.UpdateUnknown, err
 	}
-	return v.(bool), nil
+	if v.(bool) {
+		return cacheable.UpdateChanged, nil
+	}
+	return cacheable.UpdateUnchanged, nil
 }
 
 func (r *Repo) fetch(ctx context.Context) (bool, error) {
@@ -310,19 +318,19 @@ func (f *RepoFile) Path() string {
 
 // Fetch syncs the repo and reports whether this file changed since last call.
 // Safe to call concurrently. Implements Upstream.
-func (f *RepoFile) Update(ctx context.Context) (bool, error) {
+func (f *RepoFile) Update(ctx context.Context) (cacheable.UpdateStatus, error) {
 	if _, err := f.repo.Update(ctx); err != nil {
-		return false, err
+		return cacheable.UpdateUnknown, err
 	}
 	info, err := os.Stat(f.Path())
 	if err != nil {
-		return false, err
+		return cacheable.UpdateUnknown, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if info.ModTime().Equal(f.lastMod) {
-		return false, nil
+		return cacheable.UpdateUnchanged, nil
 	}
 	f.lastMod = info.ModTime()
-	return true, nil
+	return cacheable.UpdateChanged, nil
 }

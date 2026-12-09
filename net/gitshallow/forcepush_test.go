@@ -4,12 +4,26 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/therootcompany/golib/net/gitshallow"
+	"github.com/therootcompany/golib/sync/cacheable"
 )
 
-// TestRepo_ForcePushRecovery verifies that Fetch transparently picks up an
+// gitRevParse runs git rev-parse in dir and returns the trimmed output.
+func gitRevParse(t *testing.T, dir string, args ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"rev-parse"}, args...)...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// TestRepo_ForcePushRecovery verifies that Update transparently picks up an
 // upstream history rewrite. The previous pull-based flow could fail with
 // "refusing to merge unrelated histories"; the current fetch+reset must
 // succeed and install the new HEAD.
@@ -55,12 +69,18 @@ func TestRepo_ForcePushRecovery(t *testing.T) {
 	mustGit(t, scratch, "commit", "-m", "v1")
 	mustGit(t, scratch, "push", "-u", "origin", "main")
 
+	// The lease has to match the remote's ref, so record it before the rewrite.
+	v1, err := gitRevParse(t, scratch, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	// gitshallow clones, reads v1.
 	repo := gitshallow.New(upstream, clone, 1, "main")
 	if updated, err := repo.Update(t.Context()); err != nil {
 		t.Fatalf("first Update: %v", err)
-	} else if !updated {
-		t.Fatal("first Update: expected updated=true")
+	} else if updated != cacheable.UpdateChanged {
+		t.Fatal("first Update: expected changed")
 	}
 	got, err := os.ReadFile(filepath.Join(clone, "data.txt"))
 	if err != nil {
@@ -79,7 +99,10 @@ func TestRepo_ForcePushRecovery(t *testing.T) {
 	mustGit(t, scratch, "add", "data.txt")
 	mustGit(t, scratch, "commit", "-m", "v2")
 	mustGit(t, scratch, "branch", "-M", "main")
-	mustGit(t, scratch, "push", "--force", "origin", "main")
+	// --force-with-lease, not --force: the rewrite must be permitted by the
+	// guard rather than bypass it, and the expected value is the commit the
+	// remote still has. A wrapper that forbids `push --force` allows this.
+	mustGit(t, scratch, "push", "--force-with-lease=main:"+v1, "origin", "main")
 
 	// gitshallow must recover — fetch+reset, not pull --ff-only.
 	// Use a fresh instance: the same *Repo has a 1s debounce that would
@@ -87,10 +110,10 @@ func TestRepo_ForcePushRecovery(t *testing.T) {
 	repo2 := gitshallow.New(upstream, clone, 1, "main")
 	updated, err := repo2.Update(t.Context())
 	if err != nil {
-		t.Fatalf("post-force-push Fetch: %v", err)
+		t.Fatalf("post-rewrite Update: %v", err)
 	}
-	if !updated {
-		t.Error("post-force-push Fetch: expected updated=true")
+	if updated != cacheable.UpdateChanged {
+		t.Error("post-rewrite Update: expected changed")
 	}
 	got, err = os.ReadFile(filepath.Join(clone, "data.txt"))
 	if err != nil {

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/therootcompany/golib/sync/cacheable"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -181,35 +182,38 @@ func NewWith(url, path string, client *http.Client) *Cacher {
 	return &Cacher{URL: url, Path: path, client: client}
 }
 
-// Fetch sends a conditional GET and writes new content to Path if the server
-// responds with 200. Returns whether the file was updated.
+// Update sends a conditional GET and writes new content to Path if the server
+// responds with 200. It reports the outcome: UpdateSkipped when a gate (MaxAge,
+// FailureBackoff, MinInterval) prevented any request, UpdateUnchanged when the
+// server said 304, UpdateChanged when new content was installed, and
+// UpdateUnknown together with a non-nil error.
 //
 // MaxAge, FailureBackoff, and MinInterval are checked before making any HTTP request.
 // ctx cancels the in-flight request and any blocking body read.
 //
 // Safe to call concurrently — concurrent callers share a single in-flight
 // fetch (via singleflight) and all receive the same result.
-func (c *Cacher) Update(ctx context.Context) (updated bool, err error) {
+func (c *Cacher) Update(ctx context.Context) (cacheable.UpdateStatus, error) {
 	type result struct {
-		updated bool
-		err     error
+		status cacheable.UpdateStatus
+		err    error
 	}
 	v, _, _ := c.sf.Do("fetch", func() (any, error) {
-		u, err := c.fetch(ctx)
-		return result{u, err}, nil
+		status, err := c.fetch(ctx)
+		return result{status, err}, nil
 	})
 	r := v.(result)
-	return r.updated, r.err
+	return r.status, r.err
 }
 
 // fetch is the inner serialized work. singleflight ensures only one runs at
 // a time, so the cacheMeta/lastChecked/metaLoaded fields don't need a mutex.
-func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
+func (c *Cacher) fetch(ctx context.Context) (status cacheable.UpdateStatus, err error) {
 	// Load sidecar once so conditional GETs and failure backoff work after a
 	// process restart.
 	if !c.metaLoaded {
 		if err := c.loadMeta(); err != nil {
-			return false, err
+			return cacheable.UpdateUnknown, err
 		}
 		c.metaLoaded = true
 	}
@@ -217,14 +221,14 @@ func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
 	// MaxAge: file-mtime gate.
 	if c.MaxAge > 0 {
 		if info, statErr := os.Stat(c.Path); statErr == nil && time.Since(info.ModTime()) < c.MaxAge {
-			return false, nil
+			return cacheable.UpdateSkipped, nil
 		}
 	}
 	// FailureBackoff: persisted failure gate. This prevents a stale file from
 	// causing a tight retry loop against a rate-limited server.
 	if c.RetryAt != nil {
 		if time.Now().Before(*c.RetryAt) {
-			return false, nil
+			return cacheable.UpdateSkipped, nil
 		}
 	} else {
 		failureBackoff := c.FailureBackoff
@@ -232,14 +236,14 @@ func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
 			failureBackoff = c.MaxAge
 		}
 		if failureBackoff > 0 && c.LastFailure != nil && time.Since(*c.LastFailure) < failureBackoff {
-			return false, nil
+			return cacheable.UpdateSkipped, nil
 		}
 	}
 
 	// MinInterval: in-memory last-checked gate.
 	if c.MinInterval > 0 && !c.lastChecked.IsZero() {
 		if time.Since(c.lastChecked) < c.MinInterval {
-			return false, nil
+			return cacheable.UpdateSkipped, nil
 		}
 	}
 	c.lastChecked = time.Now()
@@ -255,23 +259,25 @@ func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
 	// holding .tmp means another process is mid-download; return early
 	// without hitting the wire.
 	if err := os.MkdirAll(filepath.Dir(c.Path), 0o755); err != nil {
-		return false, err
+		return cacheable.UpdateUnknown, err
 	}
 	tmp := c.Path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		if errors.Is(err, fs.ErrExist) {
-			// Peer holds .tmp. Re-read sidecar; if peer has installed a
-			// different version, signal updated=true so the caller can
-			// reload Path from disk.
+			// A peer holds .tmp. Re-read the sidecar; if the peer installed a
+			// different version, report UpdateChanged so the caller can reload
+			// Path from disk, alongside the ErrPeerFetching error.
 			prevETag, prevLM := c.ETag, c.LastMod
 			if err := c.loadMeta(); err != nil {
-				return false, err
+				return cacheable.UpdateUnknown, err
 			}
-			updated := c.ETag != prevETag || c.LastMod != prevLM
-			return updated, fmt.Errorf("%w for %s", ErrPeerFetching, c.safeURL())
+			if c.ETag != prevETag || c.LastMod != prevLM {
+				return cacheable.UpdateChanged, fmt.Errorf("%w for %s", ErrPeerFetching, c.safeURL())
+			}
+			return cacheable.UpdateUnknown, fmt.Errorf("%w for %s", ErrPeerFetching, c.safeURL())
 		}
-		return false, err
+		return cacheable.UpdateUnknown, err
 	}
 	// Any non-success path from here must remove tmp so peers aren't blocked.
 	defer func() {
@@ -281,7 +287,7 @@ func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.URL, nil)
 	if err != nil {
-		return false, err
+		return cacheable.UpdateUnknown, err
 	}
 
 	if c.ETag != "" {
@@ -298,7 +304,7 @@ func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return false, err
+		return cacheable.UpdateUnknown, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -306,13 +312,13 @@ func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
 		c.LastFailure = nil
 		c.RetryAt = nil
 		if err := c.saveMeta(); err != nil {
-			return false, fmt.Errorf("%w for %s: %w", ErrSaveMeta, c.Path, err)
+			return cacheable.UpdateUnknown, fmt.Errorf("%w for %s: %w", ErrSaveMeta, c.Path, err)
 		}
-		return false, nil
+		return cacheable.UpdateUnchanged, nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		retryAt = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-		return false, fmt.Errorf("%w %d fetching %s", ErrUnexpectedStatus, resp.StatusCode, c.safeURL())
+		return cacheable.UpdateUnknown, fmt.Errorf("%w %d fetching %s", ErrUnexpectedStatus, resp.StatusCode, c.safeURL())
 	}
 
 	body := io.Reader(resp.Body)
@@ -322,16 +328,16 @@ func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
 	}
 	n, err := io.Copy(f, body)
 	if err != nil {
-		return false, err
+		return cacheable.UpdateUnknown, err
 	}
 	if c.MaxBytes > 0 && n > c.MaxBytes {
-		return false, fmt.Errorf("%w (%d > %d) from %s", ErrBodyTooLarge, n, c.MaxBytes, c.safeURL())
+		return cacheable.UpdateUnknown, fmt.Errorf("%w (%d > %d) from %s", ErrBodyTooLarge, n, c.MaxBytes, c.safeURL())
 	}
 	if n == 0 {
-		return false, fmt.Errorf("%w from %s", ErrEmptyResponse, c.safeURL())
+		return cacheable.UpdateUnknown, fmt.Errorf("%w from %s", ErrEmptyResponse, c.safeURL())
 	}
 	if err := os.Rename(tmp, c.Path); err != nil {
-		return false, err
+		return cacheable.UpdateUnknown, err
 	}
 
 	if etag := resp.Header.Get("ETag"); etag != "" {
@@ -343,10 +349,10 @@ func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
 	c.LastFailure = nil
 	c.RetryAt = nil
 	if err := c.saveMeta(); err != nil {
-		return true, fmt.Errorf("%w for %s: %w", ErrSaveMeta, c.Path, err)
+		return cacheable.UpdateChanged, fmt.Errorf("%w for %s: %w", ErrSaveMeta, c.Path, err)
 	}
 
-	return true, nil
+	return cacheable.UpdateChanged, nil
 }
 
 func (c *Cacher) recordFailure(err error, retryAt *time.Time) error {
