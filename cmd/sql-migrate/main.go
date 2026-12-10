@@ -873,10 +873,16 @@ func create(state *State, desc string) error {
 	// (we don't want to embed db-specific logic here, and SQL doesn't define escaping)
 	migrationInsert := fmt.Sprintf("INSERT INTO _migrations (name, id) VALUES ('%s', '%s');", basename, id)
 	upContent := fmt.Appendf(nil, "-- %s (up)\nSELECT 'place your UP migration here';\n\n-- leave this as the last line\n%s\n", desc, migrationInsert)
-	_ = os.WriteFile(upPath, upContent, 0644)
+	if err := os.WriteFile(upPath, upContent, 0644); err != nil {
+		return fmt.Errorf("write migration %s: %w", upPath, err)
+	}
 	migrationDelete := fmt.Sprintf("DELETE FROM _migrations WHERE id = '%s';", id)
 	downContent := fmt.Appendf(nil, "-- %s (down)\nSELECT 'place your DOWN migration here';\n\n-- leave this as the last line\n%s\n", desc, migrationDelete)
-	_ = os.WriteFile(downPath, downContent, 0644)
+	if err := os.WriteFile(downPath, downContent, 0644); err != nil {
+		// Migrations come in pairs; don't leave an orphan half a pair behind.
+		_ = os.Remove(upPath)
+		return fmt.Errorf("write migration %s: %w", downPath, err)
+	}
 
 	fmt.Fprintf(os.Stderr, "    created pair %s\n", filepathUnclean(upPath))
 	fmt.Fprintf(os.Stderr, "                 %s\n", filepathUnclean(downPath))
@@ -924,15 +930,15 @@ func fixupMigration(dir string, basename string) (up, down bool, warn error, err
 	if !insertsOnUp {
 		id = MustRandomHex(4)
 		_ = upScan.Close()
-		upBytes, err := os.ReadFile(upPath)
-		if err != nil {
-			warn = fmt.Errorf("failed to add 'INSERT INTO _migrations ...' to %s: %w", upPath, err)
-			return false, false, warn, nil
-		}
 
 		migrationInsertLn := fmt.Sprintf("\n-- leave this as the last line\nINSERT INTO _migrations (name, id) VALUES ('%s', '%s');\n", basename, id)
-		upBytes = append(upBytes, []byte(migrationInsertLn)...)
-		if err = os.WriteFile(upPath, upBytes, 0644); err != nil {
+		upFile, err := os.OpenFile(upPath, os.O_APPEND|os.O_WRONLY, 0644)
+		if err != nil {
+			warn = fmt.Errorf("failed to append 'INSERT INTO _migrations ...' to %s: %w", upPath, err)
+			return false, false, warn, nil
+		}
+		defer func() { _ = upFile.Close() }()
+		if _, err := upFile.WriteString(migrationInsertLn); err != nil {
 			warn = fmt.Errorf("failed to append 'INSERT INTO _migrations ...' to %s: %w", upPath, err)
 			return false, false, warn, nil
 		}
@@ -966,11 +972,10 @@ func fixupMigration(dir string, basename string) (up, down bool, warn error, err
 			warn = fmt.Errorf("failed to append 'DELETE FROM _migrations ...' to %s: %v", downPath, err)
 			return false, false, warn, nil
 		}
-		defer func() { _ = downScan.Close() }()
+		defer func() { _ = downFile.Close() }()
 
-		migrationInsertLn := fmt.Sprintf("\nDELETE FROM _migrations WHERE id = '%s';\n", id)
-		_, err = downFile.Write(([]byte(migrationInsertLn)))
-		if err != nil {
+		migrationDeleteLn := fmt.Sprintf("\nDELETE FROM _migrations WHERE id = '%s';\n", id)
+		if _, err := downFile.WriteString(migrationDeleteLn); err != nil {
 			warn = fmt.Errorf("failed to add 'DELETE FROM _migrations ...' to %s: %w", downPath, err)
 			return false, false, warn, nil
 		}
