@@ -14,6 +14,7 @@ import (
 	"encoding/base64"
 	"encoding/csv"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -219,12 +220,42 @@ func readSource(ctx context.Context, source, cacheDir string, seen map[string]st
 		// On the first-ever run (no previous cache) there is nothing to
 		// restore, so we just return the parse error.
 		if previousErr == nil {
-			_ = os.WriteFile(cachePath, previous, 0o600)
-			_ = os.Remove(cachePath + ".meta")
+			// Drop the sidecar first: its etag belongs to the bad body.
+			if err := os.Remove(cachePath + ".meta"); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("remove sidecar for %s: %w", safeURL(source), err)
+			}
+			if err := restoreCache(cachePath, previous); err != nil {
+				return nil, fmt.Errorf("restore cached source %s: %w", safeURL(source), err)
+			}
 		}
 		return nil, fmt.Errorf("parse cached source %s: %w", safeURL(source), err)
 	}
 	return entries, nil
+}
+
+// restoreCache replaces cachePath via a temp in the same directory and an
+// atomic rename, so an interrupted restore cannot truncate the blocklist.
+func restoreCache(cachePath string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(cachePath), filepath.Base(cachePath)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp for %s: %w", cachePath, err)
+	}
+	tmpName := tmp.Name()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("write temp for %s: %w", cachePath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("close temp for %s: %w", cachePath, err)
+	}
+	if err := os.Rename(tmpName, cachePath); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("replace %s: %w", cachePath, err)
+	}
+	return nil
 }
 
 // Parse reads TSV or CSV data from r and returns the first column of each
