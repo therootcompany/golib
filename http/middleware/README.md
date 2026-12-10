@@ -70,6 +70,9 @@ type Middleware func(http.Handler) http.Handler
 
 #### Example: Panic handler
 
+A ready-made one lives in [`reqpanic`](./reqpanic) (`reqpanic.Recover(logger)`).
+Written out, it is this:
+
 ```go
 func recoverPanics(next http.Handler) http.Handler {
     return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
