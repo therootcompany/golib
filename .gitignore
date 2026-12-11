@@ -45,3 +45,4 @@ worktrees.git
 # Agent session files
 agents/
 LOCAL.md
+/bin/
