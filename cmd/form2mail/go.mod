@@ -4,7 +4,7 @@ go 1.26.5
 
 require (
 	github.com/joho/godotenv v1.5.1
-	github.com/therootcompany/golib/net/formmailer v0.3.3
+	github.com/therootcompany/golib/net/formmailer v0.3.5
 	golang.org/x/term v0.40.0
 )
 
@@ -17,7 +17,7 @@ require (
 	github.com/therootcompany/golib/net/dnsresolver v0.6.0 // indirect
 	github.com/therootcompany/golib/net/geoip v0.6.2 // indirect
 	github.com/therootcompany/golib/net/gitshallow v0.10.0 // indirect
-	github.com/therootcompany/golib/net/httpcache v0.6.0 // indirect
+	github.com/therootcompany/golib/net/httpcache v0.6.1 // indirect
 	github.com/therootcompany/golib/net/ipcohort v0.9.0 // indirect
 	github.com/therootcompany/golib/net/iplist v0.9.3 // indirect
 	github.com/therootcompany/golib/net/ippolicy v0.10.0 // indirect
