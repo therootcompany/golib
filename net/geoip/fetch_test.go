@@ -44,9 +44,9 @@ func TestGeoIPDBDownloadAuth(t *testing.T) {
 		user = "123456"
 		key  = "testkey"
 	)
-	var hits int32
+	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&hits, 1)
+		hits.Add(1)
 		got := r.Header.Get("Authorization")
 		want := "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+key))
 		if got != want {
@@ -81,7 +81,7 @@ func TestGeoIPDBDownloadAuth(t *testing.T) {
 	if !updated {
 		t.Fatal("Fetch #1: expected updated=true")
 	}
-	if got := atomic.LoadInt32(&hits); got != 1 {
+	if got := hits.Load(); got != 1 {
 		t.Fatalf("Fetch #1: server hits = %d, want 1", got)
 	}
 	if _, err := os.Stat(filepath.Join(dir, TarGzName("GeoLite2-City"))); err != nil {
@@ -96,7 +96,7 @@ func TestGeoIPDBDownloadAuth(t *testing.T) {
 	if updated {
 		t.Fatal("Fetch #2: expected updated=false within MaxAge")
 	}
-	if got := atomic.LoadInt32(&hits); got != 1 {
+	if got := hits.Load(); got != 1 {
 		t.Fatalf("Fetch #2: server hits = %d, want 1 (MaxAge gate)", got)
 	}
 }
