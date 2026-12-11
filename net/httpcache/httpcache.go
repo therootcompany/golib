@@ -20,7 +20,7 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-// Sentinel errors returned by Fetch; wrap with errors.Is to branch on the
+// Sentinel errors returned by Update; wrap with errors.Is to branch on the
 // failure mode. The wrapped error always includes the URL or Path context.
 var (
 	// ErrUnexpectedStatus is returned when the server replies with a
@@ -59,7 +59,7 @@ const (
 //   - FailureBackoff: skips if the last fetch failure was within this duration.
 //     0 follows MaxAge; negative disables local failure backoff. A valid
 //     Retry-After response always takes precedence.
-//   - MinInterval: skips if Fetch was called within this duration (in-memory).
+//   - MinInterval: skips if Update was called within this duration (in-memory).
 //     Guards against tight poll loops hammering a rate-limited API.
 //
 // Caching — ETag, Last-Modified, and failure retry times are persisted to a
@@ -80,15 +80,15 @@ type Cacher struct {
 	Path           string
 	MaxAge         time.Duration // 0 disables; skip HTTP if file mtime is within this
 	FailureBackoff time.Duration // 0 follows MaxAge; <0 disables local failure backoff
-	MinInterval    time.Duration // 0 disables; skip HTTP if last Fetch attempt was within this
-	MaxBytes       int64         // 0 disables; cap on body bytes read per Fetch (defends against fill-disk)
+	MinInterval    time.Duration // 0 disables; skip HTTP if last Update attempt was within this
+	MaxBytes       int64         // 0 disables; cap on body bytes read per Update (defends against fill-disk)
 	Header         http.Header   // headers sent on every request
 
 	sf          singleflight.Group
 	cacheMeta   // embedded: etag/lastMod persisted to sidecar
 	lastChecked time.Time
 	metaLoaded  bool
-	client      *http.Client // set by New/NewWith; reuses connections across Fetch calls
+	client      *http.Client // set by New/NewWith; reuses connections across Update calls
 }
 
 // cacheMeta is the sidecar format persisted alongside the downloaded file.
@@ -181,7 +181,7 @@ func NewWith(url, path string, client *http.Client) *Cacher {
 	return &Cacher{URL: url, Path: path, client: client}
 }
 
-// Fetch sends a conditional GET and writes new content to Path if the server
+// Update sends a conditional GET and writes new content to Path if the server
 // responds with 200. Returns whether the file was updated.
 //
 // MaxAge, FailureBackoff, and MinInterval are checked before making any HTTP request.
