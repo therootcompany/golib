@@ -36,12 +36,6 @@ var (
 
 	// ErrBodyTooLarge is returned when the response body exceeds MaxBytes.
 	ErrBodyTooLarge = errors.New("response body exceeds MaxBytes")
-
-	// ErrPeerFetching is returned when another process holds the .tmp
-	// download file (O_EXCL conflict). The returned `updated` is true if
-	// the peer has installed a different version since our last known
-	// state — callers can reload Path from disk and skip their own fetch.
-	ErrPeerFetching = errors.New("another process is fetching")
 )
 
 const (
@@ -100,6 +94,21 @@ type cacheMeta struct {
 }
 
 func (c *Cacher) metaPath() string { return c.Path + ".meta" }
+
+// sweepOrphans removes <pattern> siblings untouched for olderThan: left
+// by a process that died mid-download. A live writer's mtime keeps moving.
+func sweepOrphans(pattern string, olderThan time.Duration) {
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-olderThan)
+	for _, m := range matches {
+		if info, statErr := os.Stat(m); statErr == nil && info.ModTime().Before(cutoff) {
+			_ = os.Remove(m)
+		}
+	}
+}
 
 // BasicAuth returns an HTTP Basic Authorization header value.
 func BasicAuth(user, pass string) string {
@@ -250,30 +259,19 @@ func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
 		}
 	}()
 
-	// Reserve .tmp before any HTTP — O_EXCL gives us cross-process
-	// exclusion (singleflight only covers the in-process case). A peer
-	// holding .tmp means another process is mid-download; return early
-	// without hitting the wire.
+	// Uniquely named temps installed by atomic rename: overlapping
+	// downloads are harmless, and a dead process can never block a fetch.
 	if err := os.MkdirAll(filepath.Dir(c.Path), 0o755); err != nil {
 		return false, err
 	}
-	tmp := c.Path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	tmpPattern := c.Path + ".tmp.*"
+	sweepOrphans(tmpPattern, defaultTimeout)
+	f, err := os.CreateTemp(filepath.Dir(c.Path), filepath.Base(c.Path)+".tmp.")
 	if err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			// Peer holds .tmp. Re-read sidecar; if peer has installed a
-			// different version, signal updated=true so the caller can
-			// reload Path from disk.
-			prevETag, prevLM := c.ETag, c.LastMod
-			if err := c.loadMeta(); err != nil {
-				return false, err
-			}
-			updated := c.ETag != prevETag || c.LastMod != prevLM
-			return updated, fmt.Errorf("%w for %s", ErrPeerFetching, c.safeURL())
-		}
 		return false, err
 	}
-	// Any non-success path from here must remove tmp so peers aren't blocked.
+	tmp := f.Name()
+	// Non-success paths must remove the temp file so it does not linger.
 	defer func() {
 		_ = f.Close()
 		_ = os.Remove(tmp)
@@ -351,8 +349,7 @@ func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
 
 func (c *Cacher) recordFailure(err error, retryAt *time.Time) error {
 	if errors.Is(err, context.Canceled) ||
-		errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, ErrPeerFetching) {
+		errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
 	now := time.Now()

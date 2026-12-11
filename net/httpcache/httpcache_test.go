@@ -235,38 +235,83 @@ func TestCacher_MaxBytesExceeded(t *testing.T) {
 	}
 }
 
-func TestCacher_PeerFetching(t *testing.T) {
+// orphans lists the <path>.tmp.* temp files left in the cache dir.
+func orphans(t *testing.T, path string) []string {
+	t.Helper()
+	matches, err := filepath.Glob(path + ".tmp.*")
+	if err != nil {
+		t.Fatalf("glob orphans: %v", err)
+	}
+	return matches
+}
+
+func TestCacher_StaleOrphanIsSwept(t *testing.T) {
+	fs := &fakeServer{body: []byte("hello blocklist\n"), etag: `"e1"`}
+	srv := httptest.NewServer(http.HandlerFunc(fs.handler))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "data.txt")
+
+	// An orphan from a process that died mid-download, aged past the
+	// sweep threshold.
+	orphan := filepath.Join(dir, "data.txt.tmp.4242")
+	if err := os.WriteFile(orphan, []byte("partial"), 0o600); err != nil {
+		t.Fatalf("seed orphan: %v", err)
+	}
+	past := time.Now().Add(-10 * time.Minute)
+	if err := os.Chtimes(orphan, past, past); err != nil {
+		t.Fatalf("age orphan: %v", err)
+	}
+
+	c := httpcache.New(srv.URL, path)
+	if _, err := c.Update(t.Context()); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if got := orphans(t, path); len(got) != 0 {
+		t.Errorf("stale orphan not swept: %v", got)
+	}
+}
+
+func TestCacher_FreshOrphanDoesNotBlock(t *testing.T) {
 	fs := &fakeServer{body: []byte("body"), etag: `"e1"`}
 	srv := httptest.NewServer(http.HandlerFunc(fs.handler))
 	defer srv.Close()
 
+	dir := t.TempDir()
+	path := filepath.Join(dir, "data.txt")
+
+	// A live peer's temp file: never swept, never blocks our fetch.
+	orphan := filepath.Join(dir, "data.txt.tmp.4242")
+	if err := os.WriteFile(orphan, []byte("partial"), 0o600); err != nil {
+		t.Fatalf("seed orphan: %v", err)
+	}
+
+	c := httpcache.New(srv.URL, path)
+	if _, err := c.Update(t.Context()); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if got := fs.hits.Load(); got != 1 {
+		t.Errorf("server hits = %d, want 1 (a fresh orphan must not block the fetch)", got)
+	}
+	if _, err := os.Stat(orphan); err != nil {
+		t.Errorf("live peer's temp file was removed: %v", err)
+	}
+}
+
+func TestCacher_TempRemovedOnFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
 	path := filepath.Join(t.TempDir(), "data.txt")
 	c := httpcache.New(srv.URL, path)
-
-	// First Update establishes baseline etag in memory and on-disk sidecar.
-	if _, err := c.Update(t.Context()); err != nil {
-		t.Fatalf("seed Update: %v", err)
+	if _, err := c.Update(t.Context()); err == nil {
+		t.Fatal("expected error from 500 response")
 	}
-	hitsAfterSeed := fs.hits.Load()
-
-	// Simulate a peer mid-download: hold .tmp.
-	if err := os.WriteFile(path+".tmp", []byte("partial"), 0o600); err != nil {
-		t.Fatalf("seed tmp: %v", err)
-	}
-	// Simulate peer having just installed a new sidecar (different etag).
-	if err := os.WriteFile(path+".meta", []byte(`{"etag":"\"peer-new\"","last_modified":"Tue, 03 Jan 2006 15:04:05 GMT"}`), 0o600); err != nil {
-		t.Fatalf("seed meta: %v", err)
-	}
-
-	updated, err := c.Update(t.Context())
-	if !errors.Is(err, httpcache.ErrPeerFetching) {
-		t.Errorf("err = %v, want ErrPeerFetching", err)
-	}
-	if !updated {
-		t.Error("expected updated=true (peer wrote new sidecar)")
-	}
-	if got := fs.hits.Load(); got != hitsAfterSeed {
-		t.Errorf("server hits = %d, want %d (must not fetch when peer holds tmp)", got, hitsAfterSeed)
+	if got := orphans(t, path); len(got) != 0 {
+		t.Errorf("temp files left after failed Update: %v", got)
 	}
 }
 

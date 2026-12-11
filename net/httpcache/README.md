@@ -8,9 +8,8 @@ Conditional HTTP GET to a local file. ETag / Last-Modified are persisted to a
 - honors a valid server `Retry-After` response over local backoff
 - skips HTTP when the last attempt was within `MinInterval` (in-memory)
 - caps response bodies via `MaxBytes` (defends against fill-disk)
-- `O_EXCL` reservation on `<path>.tmp` for cross-process exclusion;
-  `singleflight` coalesces in-process callers
-- safe to call `Fetch` concurrently — peers see `ErrPeerFetching`
+- safe to call `Update` concurrently, even across processes — installs
+  are atomic, and a download killed mid-flight never blocks the next fetch
 
 ## Example
 
@@ -27,8 +26,6 @@ c.MaxBytes = 50 << 20      // 50 MiB cap
 
 updated, err := c.Update(ctx)
 switch {
-case errors.Is(err, httpcache.ErrPeerFetching):
-    // another process is downloading; reload from disk if updated==true
 case err != nil:
     log.Fatalf("fetch: %v", err)
 case updated:
