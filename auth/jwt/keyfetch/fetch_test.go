@@ -2,11 +2,14 @@ package keyfetch
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -577,4 +580,67 @@ func timesClose(a, b time.Time, tolerance time.Duration) bool {
 		diff = -diff
 	}
 	return diff <= tolerance
+}
+
+// --- size bound tests ---
+
+func oddOfBits(bits int) *big.Int {
+	n := big.NewInt(1).Lsh(big.NewInt(1), uint(bits-1))
+	return n.SetBit(n, 0, 1)
+}
+
+func serveJWKS(doc string) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(doc))
+	}))
+}
+
+func jwkSetOfKeys(n int) string {
+	keys := make([]string, 0, n)
+	for range n {
+		keys = append(keys, fmt.Sprintf(`{"kty":"RSA","kid":"key","e":"AQAB","n":%q}`,
+			base64.RawURLEncoding.EncodeToString(oddOfBits(1024).Bytes())))
+	}
+	return `{"keys":[` + strings.Join(keys, ",") + `]}`
+}
+
+func TestFetchURL_TooManyKeys(t *testing.T) {
+	// jwt's own ceiling is 512 keys; one more proves the fetch path reports it.
+	srv := serveJWKS(jwkSetOfKeys(513))
+	defer srv.Close()
+
+	_, _, err := FetchURL(context.Background(), srv.URL, nil)
+	if !errors.Is(err, jwt.ErrInvalidKey) {
+		t.Fatalf("error = %v, want jwt.ErrInvalidKey", err)
+	}
+	if !errors.Is(err, ErrFetchFailed) {
+		t.Errorf("error = %v, want it to satisfy ErrFetchFailed", err)
+	}
+}
+
+func TestFetchURL_OversizedBody(t *testing.T) {
+	srv := serveJWKS(strings.Repeat("A", maxResponseBody+1))
+	defer srv.Close()
+
+	_, _, err := FetchURL(context.Background(), srv.URL, nil)
+	if !errors.Is(err, ErrFetchFailed) {
+		t.Fatalf("error = %v, want ErrFetchFailed", err)
+	}
+	// The sentence shape is the stdlib one: the fact first, the sentinels last.
+	if !strings.Contains(err.Error(), " bytes, max ") ||
+		!strings.HasSuffix(err.Error(), "fetch failed") {
+		t.Errorf("message = %v, want the size fact before the sentinel tail", err)
+	}
+}
+
+func TestFetchURL_OversizedRSAKey(t *testing.T) {
+	n := base64.RawURLEncoding.EncodeToString(oddOfBits(8192).Bytes())
+	srv := serveJWKS(`{"keys":[{"kty":"RSA","kid":"big","e":"AQAB","n":"` + n + `"}]}`)
+	defer srv.Close()
+
+	_, _, err := FetchURL(context.Background(), srv.URL, nil)
+	if !errors.Is(err, jwt.ErrInvalidKey) {
+		t.Fatalf("error = %v, want jwt.ErrInvalidKey", err)
+	}
 }

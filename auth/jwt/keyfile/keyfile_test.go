@@ -15,11 +15,16 @@ import (
 	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/asn1"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/therootcompany/golib/3p/pkctestkeys"
@@ -545,5 +550,158 @@ func TestKIDConsistency_PEM_vs_JWK(t *testing.T) {
 
 	if pemKey.KID != jwkKey.KID {
 		t.Errorf("KID mismatch: PEM=%q, JWK=%q", pemKey.KID, jwkKey.KID)
+	}
+}
+
+// pkcs1PublicKey is the ASN.1 shape of a PKCS#1 RSAPublicKey, used to build a
+// key of an arbitrary modulus size without running key generation.
+type pkcs1PublicKey struct {
+	N *big.Int
+	E *big.Int
+}
+
+// The ceilings keyfile enforces on what it reads. jwt exports only
+// MaxRSAModulusBits, so these numbers are part of the contract these tests
+// pin rather than something a caller imports.
+const (
+	keyFileCeiling    = 16 << 10  // one key: 32 * (MaxRSAModulusBits/8) at the default
+	jwkSetKeyCeiling  = 512       // jwt's key-count ceiling
+	jwkSetFileCeiling = 512 << 10 // one JWK Set document
+)
+
+func oddOfBits(bits int) *big.Int {
+	n := big.NewInt(1).Lsh(big.NewInt(1), uint(bits-1))
+	return n.SetBit(n, 0, 1)
+}
+
+func TestParsePublicDER_ModulusTooLarge(t *testing.T) {
+	der, err := asn1.Marshal(pkcs1PublicKey{N: oddOfBits(8192), E: big.NewInt(65537)})
+	if err != nil {
+		t.Fatalf("marshal DER: %v", err)
+	}
+	_, err = keyfile.ParsePublicDER(der)
+	if !errors.Is(err, jwt.ErrInvalidKey) {
+		t.Fatalf("error = %v, want jwt.ErrInvalidKey", err)
+	}
+}
+
+func TestParsePublicPEM_OversizedInput(t *testing.T) {
+	data := make([]byte, keyFileCeiling+1)
+	if _, err := keyfile.ParsePublicPEM(data); !errors.Is(err, jwt.ErrInvalidKey) {
+		t.Fatalf("error = %v, want jwt.ErrInvalidKey", err)
+	}
+	if _, err := keyfile.ParsePrivateDER(data); !errors.Is(err, jwt.ErrInvalidKey) {
+		t.Fatalf("error = %v, want jwt.ErrInvalidKey", err)
+	}
+}
+
+func TestLoadPublicPEM_OversizedFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "huge.pem")
+	data := make([]byte, keyFileCeiling+1)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	_, err := keyfile.LoadPublicPEM(path)
+	if !errors.Is(err, jwt.ErrInvalidKey) {
+		t.Fatalf("error = %v, want jwt.ErrInvalidKey", err)
+	}
+	// The sentence shape is the stdlib one: the fact first, the sentinels last.
+	if !strings.Contains(err.Error(), " bytes, max ") ||
+		!strings.HasSuffix(err.Error(), "invalid key") {
+		t.Errorf("message = %v, want the size fact before the sentinel tail", err)
+	}
+}
+
+func TestLoadPublicPEM_InBoundsKey(t *testing.T) {
+	priv := pkctestkeys.RSA2048()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "key.pem")
+	block := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PUBLIC KEY",
+		Bytes: mustMarshalPKCS1PublicKey(&priv.PublicKey),
+	})
+	if err := os.WriteFile(path, block, 0600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	pub, err := keyfile.LoadPublicPEM(path)
+	if err != nil {
+		t.Fatalf("LoadPublicPEM: %v", err)
+	}
+	if pub.KID == "" {
+		t.Error("expected an auto-computed KID")
+	}
+}
+
+func mustMarshalPKCS1PublicKey(pub *rsa.PublicKey) []byte {
+	der, err := asn1.Marshal(pkcs1PublicKey{N: pub.N, E: big.NewInt(int64(pub.E))})
+	if err != nil {
+		panic(err)
+	}
+	return der
+}
+
+func jwkSetOfKeys(n int) []byte {
+	keys := make([]string, 0, n)
+	for range n {
+		keys = append(keys, fmt.Sprintf(`{"kty":"RSA","kid":"key","e":"AQAB","n":%q}`,
+			base64.RawURLEncoding.EncodeToString(oddOfBits(1024).Bytes())))
+	}
+	return []byte(`{"keys":[` + strings.Join(keys, ",") + `]}`)
+}
+
+// A JWK Set at the key ceiling is far bigger than a single key file, so it must
+// be read with the set ceiling rather than the single-key ceiling.
+func TestLoadWellKnownJWKs_AtKeyCeiling(t *testing.T) {
+	doc := jwkSetOfKeys(jwkSetKeyCeiling)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "jwks.json")
+	if err := os.WriteFile(path, doc, 0600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	jwks, err := keyfile.LoadWellKnownJWKs(path)
+	if err != nil {
+		t.Fatalf("LoadWellKnownJWKs(%d keys, %d bytes): %v", jwkSetKeyCeiling, len(doc), err)
+	}
+	if len(jwks.Keys) != jwkSetKeyCeiling {
+		t.Errorf("key count = %d, want %d", len(jwks.Keys), jwkSetKeyCeiling)
+	}
+}
+
+func TestLoadWellKnownJWKs_OversizedFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "huge-jwks.json")
+	if err := os.WriteFile(path, make([]byte, jwkSetFileCeiling+1), 0600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	_, err := keyfile.LoadWellKnownJWKs(path)
+	if !errors.Is(err, jwt.ErrInvalidKey) {
+		t.Fatalf("error = %v, want jwt.ErrInvalidKey", err)
+	}
+}
+
+func TestParsePublicPEM_ModulusTooLarge(t *testing.T) {
+	der, err := asn1.Marshal(pkcs1PublicKey{N: oddOfBits(8192), E: big.NewInt(65537)})
+	if err != nil {
+		t.Fatalf("marshal DER: %v", err)
+	}
+	block := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: der})
+	if _, err := keyfile.ParsePublicPEM(block); !errors.Is(err, jwt.ErrInvalidKey) {
+		t.Fatalf("error = %v, want jwt.ErrInvalidKey", err)
+	}
+}
+
+// The private-key ceiling is asserted in the jwt package: every path here ends
+// at jwt.FromPrivateKey, which bounds the modulus. Building a self-consistent
+// oversized private key would mean either a 22 s keygen or hand-rolled number
+// theory, and the parser rejects an inconsistent one in under a millisecond
+// anyway.
+func TestParsePrivatePEM_OversizedInput(t *testing.T) {
+	block := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: make([]byte, keyFileCeiling+1),
+	})
+	if _, err := keyfile.ParsePrivatePEM(block); !errors.Is(err, jwt.ErrInvalidKey) {
+		t.Fatalf("error = %v, want jwt.ErrInvalidKey", err)
 	}
 }

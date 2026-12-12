@@ -89,11 +89,20 @@ func (raw *RawJWT) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &v); err != nil {
 		return err
 	}
+	// The ceiling is on the assembled document: three segments and the two dots
+	// between them.
+	token := len(v.Protected) + 1 + len(v.Payload) + 1 + len(v.Signature)
+	if token > maxTokenBytes {
+		return tooLarge(ErrMalformedToken, "JWS", token, maxTokenBytes, "bytes")
+	}
 	raw.Protected = []byte(v.Protected)
 	raw.Payload = []byte(v.Payload)
 	sig, err := base64.RawURLEncoding.DecodeString(v.Signature)
 	if err != nil {
 		return fmt.Errorf("signature base64: %w", err)
+	}
+	if limit := maxRSAModulusBytes(); len(sig) > limit {
+		return tooLarge(ErrMalformedToken, "signature", len(sig), limit, "bytes")
 	}
 	raw.Signature = sig
 	return nil
@@ -233,6 +242,9 @@ func (h *RFCHeader) GetRFCHeader() *RFCHeader { return h }
 // with fields beyond alg/kid/typ. Call [RawJWT.UnmarshalHeader] to decode
 // the protected header, or build a full [*JWT] with [Decode] instead.
 func DecodeRaw(tokenStr string) (*RawJWT, error) {
+	if len(tokenStr) > maxTokenBytes {
+		return nil, tooLarge(ErrMalformedToken, "token", len(tokenStr), maxTokenBytes, "bytes")
+	}
 	parts := strings.Split(tokenStr, ".")
 	if len(parts) != 3 {
 		if len(parts) == 1 && parts[0] == "" {
@@ -244,6 +256,9 @@ func DecodeRaw(tokenStr string) (*RawJWT, error) {
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
 		return nil, fmt.Errorf("signature base64: %w: %w", ErrSignatureInvalid, err)
+	}
+	if limit := maxRSAModulusBytes(); len(sig) > limit {
+		return nil, tooLarge(ErrMalformedToken, "signature", len(sig), limit, "bytes")
 	}
 
 	return &RawJWT{
@@ -347,7 +362,11 @@ func Encode(jws VerifiableJWT) (string, error) {
 	protected := jws.GetProtected()
 	payload := jws.GetPayload()
 	sig := base64.RawURLEncoding.EncodeToString(jws.GetSignature())
-	out := make([]byte, 0, len(protected)+1+len(payload)+1+len(sig))
+	size := len(protected) + 1 + len(payload) + 1 + len(sig)
+	if size > maxTokenBytes {
+		return "", tooLarge(ErrMalformedToken, "token", size, maxTokenBytes, "bytes")
+	}
+	out := make([]byte, 0, size)
 	out = append(out, protected...)
 	out = append(out, '.')
 	out = append(out, payload...)

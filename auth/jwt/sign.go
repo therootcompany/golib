@@ -68,6 +68,9 @@ func NewSigner(keys []*PrivateKey, retiredKeys ...PublicKey) (*Signer, error) {
 		if k == nil || k.privKey == nil {
 			return nil, fmt.Errorf("NewSigner: key[%d]: %w", i, ErrNoSigningKey)
 		}
+		if err := checkPrivateKeySize(k.privKey); err != nil {
+			return nil, fmt.Errorf("NewSigner: key[%d]: %w", i, err)
+		}
 		ss[i] = *k
 
 		// Derive algorithm from key type; validate caller's Alg if already set.
@@ -116,6 +119,11 @@ func NewSigner(keys []*PrivateKey, retiredKeys ...PublicKey) (*Signer, error) {
 
 	// Append retired keys so they appear in the JWKS endpoint but are
 	// never selected for signing.
+	for i, rk := range retiredKeys {
+		if err := checkPublicKeySize(rk.Key); err != nil {
+			return nil, fmt.Errorf("NewSigner: retired key[%d] kid %q: %w", i, rk.KID, err)
+		}
+	}
 	pubs = append(pubs, retiredKeys...)
 	return &Signer{
 		WellKnownJWKs: WellKnownJWKs{Keys: pubs},
@@ -187,7 +195,10 @@ func (s *Signer) SignJWT(jws SignableJWT) error {
 		return err
 	}
 
-	input := signingInputBytes(jws.GetProtected(), jws.GetPayload())
+	input, err := signingInputBytes(jws.GetProtected(), jws.GetPayload())
+	if err != nil {
+		return err
+	}
 
 	sig, err := signBytes(pk.privKey, alg, hash, ecKeySize, input)
 	if err != nil {
@@ -237,7 +248,10 @@ func (s *Signer) SignRaw(hdr Header, payload []byte) (*RawJWT, error) {
 	protectedB64 := base64.RawURLEncoding.EncodeToString(headerJSON)
 	payloadB64 := base64.RawURLEncoding.EncodeToString(payload)
 
-	input := signingInputBytes([]byte(protectedB64), []byte(payloadB64))
+	input, err := signingInputBytes([]byte(protectedB64), []byte(payloadB64))
+	if err != nil {
+		return nil, err
+	}
 
 	sig, err := signBytes(pk.privKey, alg, hash, ecKeySize, input)
 	if err != nil {

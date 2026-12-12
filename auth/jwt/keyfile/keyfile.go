@@ -33,11 +33,22 @@ import (
 	"github.com/therootcompany/golib/auth/jwt"
 )
 
+// maxKeyFileBytes is the ceiling on a blob or file holding one key; it tracks
+// jwt.MaxRSAModulusBits.
+func maxKeyFileBytes() int { return 32 * (jwt.MaxRSAModulusBits / 8) }
+
+// maxSetFileBytes is the ceiling on a JWK Set read from disk - the same 512 KiB
+// the jwt parser puts on a JWK Set document.
+const maxSetFileBytes = 512 << 10
+
 // --- Parse functions (bytes => key) ---
 
 // ParsePublicPEM parses a PEM-encoded public key (SPKI "PUBLIC KEY" or
 // PKCS#1 "RSA PUBLIC KEY") into a [jwt.PublicKey] with auto-computed KID.
 func ParsePublicPEM(data []byte) (*jwt.PublicKey, error) {
+	if err := checkEncodedSize(data, "PEM public key"); err != nil {
+		return nil, err
+	}
 	block, _ := pem.Decode(data)
 	if block == nil {
 		return nil, fmt.Errorf("no PEM block found: %w", jwt.ErrInvalidKey)
@@ -49,6 +60,9 @@ func ParsePublicPEM(data []byte) (*jwt.PublicKey, error) {
 // PKCS#1 "RSA PRIVATE KEY", or SEC 1 "EC PRIVATE KEY") into a
 // [jwt.PrivateKey] with auto-computed KID.
 func ParsePrivatePEM(data []byte) (*jwt.PrivateKey, error) {
+	if err := checkEncodedSize(data, "PEM private key"); err != nil {
+		return nil, err
+	}
 	block, _ := pem.Decode(data)
 	if block == nil {
 		return nil, fmt.Errorf("no PEM block found: %w", jwt.ErrInvalidKey)
@@ -59,6 +73,9 @@ func ParsePrivatePEM(data []byte) (*jwt.PrivateKey, error) {
 // ParsePublicDER parses a DER-encoded public key into a [jwt.PublicKey] with
 // auto-computed KID. It tries SPKI (PKIX) first, then PKCS#1 RSA.
 func ParsePublicDER(data []byte) (*jwt.PublicKey, error) {
+	if err := checkEncodedSize(data, "DER public key"); err != nil {
+		return nil, err
+	}
 	// Try SPKI / PKIX (most common modern format).
 	if pub, err := x509.ParsePKIXPublicKey(data); err == nil {
 		return jwt.FromPublicKey(pub)
@@ -73,6 +90,9 @@ func ParsePublicDER(data []byte) (*jwt.PublicKey, error) {
 // ParsePrivateDER parses a DER-encoded private key into a [jwt.PrivateKey]
 // with auto-computed KID. It tries PKCS#8 first, then SEC 1 EC, then PKCS#1 RSA.
 func ParsePrivateDER(data []byte) (*jwt.PrivateKey, error) {
+	if err := checkEncodedSize(data, "DER private key"); err != nil {
+		return nil, err
+	}
 	// Try PKCS#8 (most common modern format, any algorithm).
 	if key, err := x509.ParsePKCS8PrivateKey(data); err == nil {
 		signer, ok := key.(crypto.Signer)
@@ -96,7 +116,7 @@ func ParsePrivateDER(data []byte) (*jwt.PrivateKey, error) {
 
 // LoadPublicJWK loads a single JWK from a local file.
 func LoadPublicJWK(path string) (*jwt.PublicKey, error) {
-	data, err := os.ReadFile(path)
+	data, err := readKeyFile(path, maxKeyFileBytes())
 	if err != nil {
 		return nil, err
 	}
@@ -105,16 +125,17 @@ func LoadPublicJWK(path string) (*jwt.PublicKey, error) {
 
 // LoadPrivateJWK loads a single private JWK from a local file.
 func LoadPrivateJWK(path string) (*jwt.PrivateKey, error) {
-	data, err := os.ReadFile(path)
+	data, err := readKeyFile(path, maxKeyFileBytes())
 	if err != nil {
 		return nil, err
 	}
 	return jwt.ParsePrivateJWK(data)
 }
 
-// LoadWellKnownJWKs loads a JWKS document from a local file.
+// LoadWellKnownJWKs loads a JWKS document from a local file, capped at
+// maxSetFileBytes.
 func LoadWellKnownJWKs(path string) (jwt.WellKnownJWKs, error) {
-	data, err := os.ReadFile(path)
+	data, err := readKeyFile(path, maxSetFileBytes)
 	if err != nil {
 		return jwt.WellKnownJWKs{}, err
 	}
@@ -159,7 +180,7 @@ func SavePrivateJWK(path string, priv *jwt.PrivateKey) error {
 
 // LoadPublicPEM loads a PEM-encoded public key from a local file.
 func LoadPublicPEM(path string) (*jwt.PublicKey, error) {
-	data, err := os.ReadFile(path)
+	data, err := readKeyFile(path, maxKeyFileBytes())
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +189,7 @@ func LoadPublicPEM(path string) (*jwt.PublicKey, error) {
 
 // LoadPrivatePEM loads a PEM-encoded private key from a local file.
 func LoadPrivatePEM(path string) (*jwt.PrivateKey, error) {
-	data, err := os.ReadFile(path)
+	data, err := readKeyFile(path, maxKeyFileBytes())
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +198,7 @@ func LoadPrivatePEM(path string) (*jwt.PrivateKey, error) {
 
 // LoadPublicDER loads a DER-encoded public key from a local file.
 func LoadPublicDER(path string) (*jwt.PublicKey, error) {
-	data, err := os.ReadFile(path)
+	data, err := readKeyFile(path, maxKeyFileBytes())
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +207,7 @@ func LoadPublicDER(path string) (*jwt.PublicKey, error) {
 
 // LoadPrivateDER loads a DER-encoded private key from a local file.
 func LoadPrivateDER(path string) (*jwt.PrivateKey, error) {
-	data, err := os.ReadFile(path)
+	data, err := readKeyFile(path, maxKeyFileBytes())
 	if err != nil {
 		return nil, err
 	}
@@ -194,6 +215,29 @@ func LoadPrivateDER(path string) (*jwt.PrivateKey, error) {
 }
 
 // --- Internal helpers ---
+
+// readKeyFile reads a key file, refusing anything over limit before parsing.
+// The size check has to come first: x509 precomputes CRT values while it parses.
+func readKeyFile(path string, limit int) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > int64(limit) {
+		return nil, fmt.Errorf("key file %q is %d bytes, max %d bytes: %w",
+			path, info.Size(), limit, jwt.ErrInvalidKey)
+	}
+	return os.ReadFile(path)
+}
+
+func checkEncodedSize(data []byte, what string) error {
+	limit := maxKeyFileBytes()
+	if len(data) > limit {
+		return fmt.Errorf("%s is %d bytes, max %d bytes: %w",
+			what, len(data), limit, jwt.ErrInvalidKey)
+	}
+	return nil
+}
 
 // parsePublicPEMBlock parses a decoded PEM block into a [jwt.PublicKey].
 func parsePublicPEMBlock(block *pem.Block) (*jwt.PublicKey, error) {

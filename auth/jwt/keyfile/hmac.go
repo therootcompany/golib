@@ -21,7 +21,7 @@ import (
 // The file must contain a JSON object with "kty":"oct" and "k" fields.
 // If the JWK has no "kid" field, the KID is left unset.
 func LoadSharedSecretJWK(path string) (*jwt.SharedSecret, error) {
-	data, err := os.ReadFile(path)
+	data, err := readKeyFile(path, maxKeyFileBytes())
 	if err != nil {
 		return nil, err
 	}
@@ -34,7 +34,7 @@ func LoadSharedSecretJWK(path string) (*jwt.SharedSecret, error) {
 // Use this when the secret is stored as raw bytes in a plain-text file
 // (e.g. openssl rand output file with a trailing newline).
 func LoadSharedSecretString(path string) (*jwt.SharedSecret, error) {
-	data, err := os.ReadFile(path)
+	data, err := readKeyFile(path, maxKeyFileBytes())
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +47,7 @@ func LoadSharedSecretString(path string) (*jwt.SharedSecret, error) {
 //
 // Use this when the file contents are binary or must be preserved exactly.
 func LoadSharedSecretBytes(path string) (*jwt.SharedSecret, error) {
-	data, err := os.ReadFile(path)
+	data, err := readKeyFile(path, maxKeyFileBytes())
 	if err != nil {
 		return nil, err
 	}

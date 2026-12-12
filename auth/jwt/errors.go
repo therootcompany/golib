@@ -27,17 +27,24 @@ var (
 
 	// Signature and algorithm errors - returned during signing and
 	// verification when the signature, algorithm, or key type is wrong.
-	ErrSignatureInvalid   = errors.New("signature invalid")
-	ErrUnsupportedAlg     = errors.New("unsupported algorithm")
-	ErrAlgConflict        = errors.New("algorithm conflict")
-	ErrUnsupportedKeyType = errors.New("unsupported key type")
-	ErrUnsupportedCurve   = errors.New("unsupported curve")
+	ErrSignatureInvalid = errors.New("signature invalid")
+	ErrUnsupportedAlg   = errors.New("unsupported algorithm")
+	ErrAlgConflict      = errors.New("algorithm conflict")
+
+	// Wrong key type or unsupported curve wraps ErrInvalidKey.
+	ErrUnsupportedCurve   = fmt.Errorf("%w: unsupported curve", ErrInvalidKey)
+	ErrUnsupportedKeyType = fmt.Errorf("%w: unsupported key type", ErrInvalidKey)
 
 	// Key errors - returned when key material is invalid or insufficient.
+	// ErrInvalidKey is the base for every key problem, sized or not.
 	ErrInvalidKey        = errors.New("invalid key")
-	ErrKeyTooSmall       = fmt.Errorf("%w: key too small", ErrInvalidKey)
 	ErrMissingKeyData    = fmt.Errorf("%w: missing key data", ErrInvalidKey)
 	ErrUnsupportedFormat = errors.New("unsupported format")
+
+	// ErrKeyTooSmall is the floor sentinel from limits.go; it wraps
+	// ErrInvalidKey. Ceilings need no sentinel - an oversized key is just an
+	// invalid key.
+	ErrKeyTooSmall = fmt.Errorf("%w: key too small", ErrInvalidKey)
 
 	// Verification errors - returned by [Verifier.Verify] and
 	// [Signer.SignJWT] when no key matches the token's kid.
