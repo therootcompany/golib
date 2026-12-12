@@ -216,7 +216,7 @@ func getOrCreateCSVFile(csvPath string) (csvauth.NamedReadCloser, error) {
 			panic(err)
 		}
 		fmt.Fprintf(os.Stderr, "Creating new credentials csv at %s\n", csvAbs)
-		r, err = os.OpenFile(csvPath, os.O_RDWR|os.O_CREATE, 0640)
+		r, err = os.OpenFile(csvPath, os.O_RDONLY|os.O_CREATE, 0600)
 		if err != nil {
 			return nil, err
 		}
@@ -396,7 +396,10 @@ func handleSet(args []string, aesKey []byte, csvFile csvauth.NamedReadCloser) {
 		records = append(records, record)
 	}
 
-	writeCSV(csvFile.Name(), records)
+	if err := writeCSV(csvFile.Name(), records); err != nil {
+		fmt.Fprintf(os.Stderr, "Error writing %q: %v\n", csvFile.Name(), err)
+		os.Exit(1)
+	}
 	if exists {
 		fmt.Fprintf(os.Stderr, "Wrote %q with new password for %q\n", csvFile.Name(), name)
 	} else {
@@ -498,26 +501,42 @@ func handleCheck(args []string, aesKey []byte, csvFile csvauth.NamedReadCloser) 
 	fmt.Println("verified")
 }
 
-func writeCSV(csvPath string, records [][]string) {
-	f, err := os.Create(csvPath)
+func writeCSV(csvPath string, records [][]string) error {
+	f, err := os.CreateTemp(filepath.Dir(csvPath), filepath.Base(csvPath)+".*.tmp")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error creating CSV: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("create temp for %s: %w", csvPath, err)
 	}
-	defer func() { _ = f.Close() }()
+	tmpPath := f.Name()
+	defer func() {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+	}()
 
 	writer := csv.NewWriter(f)
 	writer.Comma = '\t'
 
-	_ = writer.Write([]string{"purpose", "name", "algo", "salt", "derived", "roles", "extra"})
+	if err := writer.Write([]string{"purpose", "name", "algo", "salt", "derived", "roles", "extra"}); err != nil {
+		return fmt.Errorf("write CSV: %w", err)
+	}
 	for _, record := range records {
-		_ = writer.Write(record)
+		if err := writer.Write(record); err != nil {
+			return fmt.Errorf("write CSV: %w", err)
+		}
 	}
 	writer.Flush()
 	if err := writer.Error(); err != nil {
-		fmt.Fprintf(os.Stderr, "Error writing CSV: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("write CSV: %w", err)
 	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync temp for %s: %w", csvPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close temp for %s: %w", csvPath, err)
+	}
+	if err := os.Rename(tmpPath, csvPath); err != nil {
+		return fmt.Errorf("replace %s: %w", csvPath, err)
+	}
+	return nil
 }
 
 func generatePassword() string {
