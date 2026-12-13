@@ -1,9 +1,8 @@
 module github.com/therootcompany/golib/database
 
-go 1.26.5
+go 1.27.0
 
 require (
-	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.10.0
 	github.com/jszwec/csvutil v1.10.0
 	github.com/therootcompany/golib/database/sqlmigrate v1.0.3

@@ -4,8 +4,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
-
-	"github.com/google/uuid"
+	"uuid"
 )
 
 // UUID is a nullable UUID that implements CSV, JSON, and driver interfaces.

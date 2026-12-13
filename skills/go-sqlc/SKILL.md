@@ -168,14 +168,15 @@ gen:
   go:
     overrides:
       # by DB type (both nullable and non-nullable)
+      # stdlib uuid (Go 1.27+) replaces github.com/google/uuid
       - db_type: "uuid"
         go_type:
-          import: "github.com/google/uuid"
+          import: "uuid"
           type: "UUID"
       - db_type: "uuid"
         nullable: true
         go_type:
-          import: "github.com/google/uuid"
+          import: "uuid"
           type: "UUID"
           pointer: true
       # by column (takes precedence over db_type)
