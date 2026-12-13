@@ -43,3 +43,20 @@ Both use the same migration file format and `_migrations` tracking table.
 - **ID-based matching**: migrations matched by 8-char hex ID, not name — safe to rename
 - **Shell-first CLI**: generates reviewable scripts, never executes directly
 - **Separate Go modules**: each backend is its own module to avoid pulling unnecessary drivers
+
+## See also
+
+- **Queries** — the `go-sqlc` skill (sibling: `skills/go-sqlc/`): all SQL in Go
+  goes through sqlc (no inline SQL in Go code); migrations own schema
+  history, sqlc owns queries + generated types (ephemeral, gitignored).
+  `sqlc.yaml`'s `schema:` should point at the migration up-files only, e.g.
+  `schema: "sql/migrations/*.up.sql"`; re-run `sqlc generate` after any
+  migration or query change.
+- **Row types** — `github.com/therootcompany/golib/database/csvx`: nullable
+  CSV/JSON/SQL bridge types (MarshalCSV/JSON + driver.Value/Scan) so one
+  struct spans sheets, files, and databases. Migrations and sqlc are
+  schema/query concerns; csvx is the row-shape concern. csvx IS sqlc-
+  compatible: map columns to csvx types via sqlc.yaml `overrides`
+  (`go_type.import: github.com/therootcompany/golib/database/csvx`) — see
+  the go-sqlc skill for the working convention (uuid/timestamptz always
+  csvx; text/varchar/boolean/date csvx only when nullable).

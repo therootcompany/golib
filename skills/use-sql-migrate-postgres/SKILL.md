@@ -97,3 +97,9 @@ runner := pgmigrate.New(conn)
 - String concatenation: `id || CHR(9) || name` (used by sync query)
 - Timestamps: `TIMESTAMP DEFAULT CURRENT_TIMESTAMP`
 - Error code 42P01 = table doesn't exist (handled automatically by pgmigrate for initial migration)
+
+## See also
+
+- **Index skill** — `use-sqlmigrate` (already loaded via `depends`):
+  carries the shared cross-references — the `go-sqlc` skill for queries
+  and `csvx` for row types.

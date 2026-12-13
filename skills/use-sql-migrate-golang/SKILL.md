@@ -149,3 +149,9 @@ case "add":
 ```
 
 See example apps in `cmd/sql-migrate/examples/` for full implementations.
+
+## See also
+
+- **Index skill** — `use-sqlmigrate` (already loaded via `depends`):
+  carries the shared cross-references — the `go-sqlc` skill for queries
+  and `csvx` for row types.
