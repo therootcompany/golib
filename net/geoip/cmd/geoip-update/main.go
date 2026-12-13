@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -86,7 +87,7 @@ func main() {
 	fs.StringVar(&cfg.ConfPath, "config", "GeoIP.conf", "path to GeoIP.conf")
 	fs.StringVar(&cfg.Dir, "dir", "", "directory to store .tar.gz files (overrides DatabaseDirectory in config)")
 	fs.StringVar(&cfg.BaseURL, "base-url", "", "base URL for database downloads (overrides DownloadBase in geoip package)")
-	fs.IntVar(&cfg.FreshDays, "fresh-days", 3, "skip download if file is younger than N days")
+	fs.IntVar(&cfg.FreshDays, "fresh-days", 3, "skip update if file is younger than N days")
 	fs.StringVar(&cfg.Format, "format", "", "output format: pretty, tsv, csv, json (default: auto)")
 	fs.BoolVar(&cfg.HumanReadable, "human-readable", false, "use human-readable output (same as --format pretty)")
 	fs.BoolVar(&cfg.HumanReadable, "h", false, "use human-readable output (same as --format pretty)")
@@ -171,8 +172,19 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil)).With("component", "geoip")
+	slog.SetDefault(logger)
+	runStart := time.Now()
+	logger.Info("geoip-update starting",
+		"version", version,
+		"config", cfg.ConfPath,
+		"dir", outDir,
+		"editions", len(conf.EditionIDs),
+		"fresh_days", cfg.FreshDays)
+
 	results := make([]result, 0, len(conf.EditionIDs))
 	exitCode := 0
+	counts := map[string]int{}
 	for _, edition := range conf.EditionIDs {
 		path := filepath.Join(outDir, geoip.TarGzName(edition))
 		base := conf.BaseURL
@@ -189,21 +201,34 @@ func main() {
 		cacher.MaxAge = maxAge
 		cacher.FailureBackoff = defaultFailureBackoff
 		cacher.Header = authHeader
-		_, _ = fmt.Fprintf(os.Stderr, "Fetching %s... ", edition)
 		t := time.Now()
-		updated, err := cacher.Update(ctx)
+		outcome, err := cacher.Update(ctx)
 		if err != nil {
-			_, _ = fmt.Fprintln(os.Stderr)
-			_, _ = fmt.Fprintf(os.Stderr, "error: %s: %v\n", edition, err)
+			logger.Error("edition failed",
+				"edition", edition,
+				"error", err,
+				"elapsed_ms", time.Since(t).Milliseconds())
 			results = append(results, result{State: "error", Edition: edition, Path: path, Error: err.Error()})
+			counts["error"]++
 			exitCode = 1
 			continue
 		}
-		state := "fresh"
-		if updated {
-			state = "updated"
+		state := stateFor(outcome)
+		counts[state]++
+		if state == "error" {
+			// Only reachable via the reserved unknown outcome: a bug
+			// somewhere, and it must not exit quietly.
+			logger.Error("unclassifiable outcome",
+				"edition", edition,
+				"outcome", outcome,
+				"elapsed_ms", time.Since(t).Milliseconds())
+			exitCode = 1
+		} else {
+			logger.Info("edition checked",
+				"edition", edition,
+				"outcome", state,
+				"elapsed_ms", time.Since(t).Milliseconds())
 		}
-		_, _ = fmt.Fprintf(os.Stderr, "%s (%s)\n", time.Since(t).Round(time.Millisecond), state)
 		info, statErr := os.Stat(path)
 		date := ""
 		if statErr == nil {
@@ -211,11 +236,32 @@ func main() {
 		}
 		results = append(results, result{State: state, Edition: edition, Path: path, Date: date})
 	}
+	logger.Info("geoip-update finished",
+		"updated", counts["updated"],
+		"unchanged", counts["unchanged"],
+		"skipped", counts["skipped"],
+		"errors", counts["error"],
+		"exit_code", exitCode,
+		"elapsed_ms", time.Since(runStart).Milliseconds())
 	if err := writeResults(os.Stdout, format, results); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "error: write output: %v\n", err)
 		exitCode = 1
 	}
 	os.Exit(exitCode)
+}
+
+// stateFor maps a cache outcome to the report's state vocabulary.
+func stateFor(outcome httpcache.Outcome) string {
+	switch outcome {
+	case httpcache.OutcomeUpdated:
+		return "updated"
+	case httpcache.OutcomeUnchanged:
+		return "unchanged"
+	case httpcache.OutcomeSkip:
+		return "skipped"
+	default:
+		return "error" // reserved unknown sentinel: an internal bug, surface it
+	}
 }
 
 func resolveFormat(format string, out *os.File) (string, error) {

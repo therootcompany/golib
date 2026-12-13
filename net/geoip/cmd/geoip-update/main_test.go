@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+
+	"github.com/therootcompany/golib/net/httpcache"
 )
 
 func TestParseFormat(t *testing.T) {
@@ -32,5 +34,18 @@ func TestWriteResultsTSVHasNoHeader(t *testing.T) {
 	}
 	if !strings.HasPrefix(out.String(), "updated\tGeoLite2-City\t") {
 		t.Fatalf("TSV row = %q", out.String())
+	}
+}
+
+func TestStateFor(t *testing.T) {
+	for outcome, want := range map[httpcache.Outcome]string{
+		httpcache.OutcomeUpdated:   "updated",
+		httpcache.OutcomeUnchanged: "unchanged",
+		httpcache.OutcomeSkip:      "skipped",
+		httpcache.OutcomeUnknown:   "error", // reserved sentinel surfaces as an error
+	} {
+		if got := stateFor(outcome); got != want {
+			t.Errorf("stateFor(%v) = %q, want %q", outcome, got, want)
+		}
 	}
 }
