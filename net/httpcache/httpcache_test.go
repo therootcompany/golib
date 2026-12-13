@@ -43,12 +43,12 @@ func TestCacher_Download(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "data.txt")
 	c := httpcache.New(srv.URL, path)
 
-	updated, err := c.Update(t.Context())
+	outcome, err := c.Update(t.Context())
 	if err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if !updated {
-		t.Error("first Update: expected updated=true")
+	if outcome != httpcache.OutcomeUpdated {
+		t.Errorf("first Update: outcome = %v, want %v", outcome, httpcache.OutcomeUpdated)
 	}
 	got, err := os.ReadFile(path)
 	if err != nil {
@@ -97,12 +97,12 @@ func TestCacher_ConditionalGet_SameCacher(t *testing.T) {
 		t.Fatalf("first Update: %v", err)
 	}
 
-	updated, err := c.Update(t.Context())
+	outcome, err := c.Update(t.Context())
 	if err != nil {
 		t.Fatalf("second Update: %v", err)
 	}
-	if updated {
-		t.Error("second Update: expected updated=false (304 path)")
+	if outcome != httpcache.OutcomeUnchanged {
+		t.Errorf("second Update: outcome = %v, want %v (304 path)", outcome, httpcache.OutcomeUnchanged)
 	}
 	if got := fs.hits.Load(); got != 2 {
 		t.Errorf("server hits = %d, want 2 (both Fetches must reach the wire)", got)
@@ -122,12 +122,12 @@ func TestCacher_ConditionalGet_FreshCacher(t *testing.T) {
 	}
 
 	fresh := httpcache.New(srv.URL, path)
-	updated, err := fresh.Update(t.Context())
+	outcome, err := fresh.Update(t.Context())
 	if err != nil {
 		t.Fatalf("fresh Update: %v", err)
 	}
-	if updated {
-		t.Error("fresh Update: expected updated=false (sidecar should have provided ETag)")
+	if outcome != httpcache.OutcomeUnchanged {
+		t.Errorf("fresh Update: outcome = %v, want %v (sidecar should have provided ETag)", outcome, httpcache.OutcomeUnchanged)
 	}
 }
 
@@ -176,12 +176,12 @@ func TestCacher_MaxAgeBacksOffAfterFailure(t *testing.T) {
 	// of retrying immediately against the rate-limited server.
 	fresh := httpcache.New(srv.URL, path)
 	fresh.MaxAge = time.Hour
-	updated, err := fresh.Update(t.Context())
+	outcome, err := fresh.Update(t.Context())
 	if err != nil {
 		t.Fatalf("backoff Update: %v", err)
 	}
-	if updated {
-		t.Error("backoff Update: updated=true, want false")
+	if outcome != httpcache.OutcomeSkip {
+		t.Errorf("backoff Update: outcome = %v, want %v", outcome, httpcache.OutcomeSkip)
 	}
 	if got := hits.Load(); got != 1 {
 		t.Errorf("server hits = %d, want 1", got)
@@ -205,12 +205,12 @@ func TestCacher_RetryAfterOverridesFailureBackoff(t *testing.T) {
 	}
 
 	fresh := httpcache.New(srv.URL, path)
-	updated, err := fresh.Update(t.Context())
+	outcome, err := fresh.Update(t.Context())
 	if err != nil {
 		t.Fatalf("Retry-After Update: %v", err)
 	}
-	if updated {
-		t.Error("Retry-After Update: updated=true, want false")
+	if outcome != httpcache.OutcomeSkip {
+		t.Errorf("Retry-After Update: outcome = %v, want %v", outcome, httpcache.OutcomeSkip)
 	}
 	if got := hits.Load(); got != 1 {
 		t.Errorf("server hits = %d, want 1", got)
@@ -362,8 +362,8 @@ func TestCacher_FailureBackoff(t *testing.T) {
 	}
 
 	// The immediate retry must not reach the wire.
-	if updated, err := c.Update(t.Context()); err != nil || updated {
-		t.Fatalf("retry: updated=%v err=%v, want false/nil (backoff gate)", updated, err)
+	if outcome, err := c.Update(t.Context()); err != nil || outcome != httpcache.OutcomeSkip {
+		t.Fatalf("retry: outcome=%v err=%v, want skip/nil (backoff gate)", outcome, err)
 	}
 	if got := fs.hits.Load(); got != 1 {
 		t.Errorf("server hits = %d, want 1 (failed fetch must be gated)", got)
@@ -378,12 +378,12 @@ func TestCacher_FailureBackoff(t *testing.T) {
 	}
 	fresh := httpcache.New(srv.URL, path)
 	fresh.FailureBackoff = time.Hour
-	updated, err := fresh.Update(t.Context())
+	outcome, err := fresh.Update(t.Context())
 	if err != nil {
 		t.Fatalf("retry after backoff: %v", err)
 	}
-	if !updated {
-		t.Error("retry after backoff: expected updated=true")
+	if outcome != httpcache.OutcomeUpdated {
+		t.Errorf("retry after backoff: outcome = %v, want %v", outcome, httpcache.OutcomeUpdated)
 	}
 	if got := fs.hits.Load(); got != 2 {
 		t.Errorf("server hits = %d, want 2", got)
@@ -418,8 +418,8 @@ func TestCacher_FailureBackoffDefaultsToMaxAge(t *testing.T) {
 	if _, err := c.Update(t.Context()); err == nil {
 		t.Fatal("first Update: expected error")
 	}
-	if updated, err := c.Update(t.Context()); err != nil || updated {
-		t.Fatalf("retry: updated=%v err=%v, want gated", updated, err)
+	if outcome, err := c.Update(t.Context()); err != nil || outcome != httpcache.OutcomeSkip {
+		t.Fatalf("retry: outcome=%v err=%v, want gated", outcome, err)
 	}
 	if got := hits.Load(); got != 1 {
 		t.Errorf("server hits = %d, want 1 (backoff must default to MaxAge)", got)
@@ -445,8 +445,8 @@ func TestCacher_FailureBackoffPersistsAcrossInstances(t *testing.T) {
 	// recorded failure without a single HTTP request.
 	fresh := httpcache.New(srv.URL, path)
 	fresh.FailureBackoff = time.Hour
-	if updated, err := fresh.Update(t.Context()); err != nil || updated {
-		t.Fatalf("fresh Update: updated=%v err=%v, want gated", updated, err)
+	if outcome, err := fresh.Update(t.Context()); err != nil || outcome != httpcache.OutcomeSkip {
+		t.Fatalf("fresh Update: outcome=%v err=%v, want gated", outcome, err)
 	}
 	if got := hits.Load(); got != 1 {
 		t.Errorf("server hits = %d, want 1 (backoff must survive restart)", got)
@@ -477,9 +477,9 @@ func TestCacher_304ClearsFailure(t *testing.T) {
 
 	// The conditional GET gets a 304 — the remote proved healthy, so
 	// the failure state must be cleared.
-	updated, err := fresh.Update(t.Context())
-	if err != nil || updated {
-		t.Fatalf("Update: updated=%v err=%v, want false/nil (304)", updated, err)
+	outcome, err := fresh.Update(t.Context())
+	if err != nil || outcome != httpcache.OutcomeUnchanged {
+		t.Fatalf("Update: outcome=%v err=%v, want unchanged/nil (304)", outcome, err)
 	}
 	data, err := os.ReadFile(path + ".meta")
 	if err != nil {
@@ -524,10 +524,10 @@ func TestCacher_ContextCanceledNotBackedOff(t *testing.T) {
 
 	// A canceled fetch is not an upstream failure: the next Update must
 	// go back to the wire immediately, not wait out the backoff.
-	if updated, err := c.Update(t.Context()); err != nil {
+	if outcome, err := c.Update(t.Context()); err != nil {
 		t.Fatalf("Update after cancel: %v", err)
-	} else if !updated {
-		t.Error("Update after cancel: expected updated=true")
+	} else if outcome != httpcache.OutcomeUpdated {
+		t.Errorf("Update after cancel: outcome = %v, want %v", outcome, httpcache.OutcomeUpdated)
 	}
 	if got := hits.Load(); got != 2 {
 		t.Errorf("server hits = %d, want 2 (canceled fetch must not gate)", got)
@@ -544,5 +544,148 @@ func TestBasicAuth(t *testing.T) {
 func TestBearer(t *testing.T) {
 	if got, want := httpcache.Bearer("tok"), "Bearer tok"; got != want {
 		t.Errorf("Bearer = %q, want %q", got, want)
+	}
+}
+
+// --- success signal: last_checked persisted on successful checks ---
+
+func readMeta(t *testing.T, path string) map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(path + ".meta")
+	if err != nil {
+		t.Fatalf("sidecar not written: %v", err)
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(data, &meta); err != nil {
+		t.Fatalf("sidecar not valid JSON: %v", err)
+	}
+	return meta
+}
+
+func parseTime(t *testing.T, path string) time.Time {
+	t.Helper()
+	meta := readMeta(t, path)
+	raw, ok := meta["last_checked"].(string)
+	if !ok || raw == "" {
+		t.Fatalf("sidecar last_checked missing: %v", meta)
+	}
+	got, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		t.Fatalf("parse last_checked %q: %v", raw, err)
+	}
+	return got
+}
+
+func TestCacher_LastCheckedOnDownload(t *testing.T) {
+	fs := &fakeServer{body: []byte("hello"), etag: `"lc1"`}
+	srv := httptest.NewServer(http.HandlerFunc(fs.handler))
+	defer srv.Close()
+
+	path := filepath.Join(t.TempDir(), "data.txt")
+	before := time.Now()
+	if _, err := httpcache.New(srv.URL, path).Update(t.Context()); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	got := parseTime(t, path)
+	if got.Before(before) {
+		t.Errorf("last_checked %v before call start %v", got, before)
+	}
+}
+
+func TestCacher_LastCheckedOnUnchanged(t *testing.T) {
+	// A successful 304 is still a successful check: the sidecar must record
+	// it even though the file content did not change.
+	fs := &fakeServer{body: []byte("hello"), etag: `"lc2"`}
+	srv := httptest.NewServer(http.HandlerFunc(fs.handler))
+	defer srv.Close()
+
+	path := filepath.Join(t.TempDir(), "data.txt")
+	if _, err := httpcache.New(srv.URL, path).Update(t.Context()); err != nil {
+		t.Fatalf("seed Update: %v", err)
+	}
+	first := parseTime(t, path)
+
+	time.Sleep(10 * time.Millisecond)
+	outcome, err := httpcache.New(srv.URL, path).Update(t.Context())
+	if err != nil {
+		t.Fatalf("second Update: %v", err)
+	}
+	if outcome != httpcache.OutcomeUnchanged {
+		t.Errorf("second Update: outcome = %v, want %v (304)", outcome, httpcache.OutcomeUnchanged)
+	}
+	second := parseTime(t, path)
+	if !second.After(first) {
+		t.Errorf("last_checked did not advance on 304: %v then %v", first, second)
+	}
+}
+
+func TestCacher_LastCheckedNotWrittenOnSkip(t *testing.T) {
+	// The MaxAge gate skips HTTP entirely; a skip is not a successful
+	// check, so last_checked must not be stamped or advanced.
+	fs := &fakeServer{body: []byte("hello"), etag: `"lc3"`}
+	srv := httptest.NewServer(http.HandlerFunc(fs.handler))
+	defer srv.Close()
+
+	path := filepath.Join(t.TempDir(), "data.txt")
+	c := httpcache.New(srv.URL, path)
+	if _, err := c.Update(t.Context()); err != nil {
+		t.Fatalf("seed Update: %v", err)
+	}
+	first := parseTime(t, path)
+
+	skipped := httpcache.New(srv.URL, path)
+	skipped.MaxAge = time.Hour // file mtime is now: gate fires
+	outcome, err := skipped.Update(t.Context())
+	if err != nil {
+		t.Fatalf("skipped Update: %v", err)
+	}
+	if outcome != httpcache.OutcomeSkip {
+		t.Errorf("MaxAge gate: outcome = %v, want %v", outcome, httpcache.OutcomeSkip)
+	}
+	if got := fs.hits.Load(); got != 1 {
+		t.Errorf("server hits = %d, want 1 (skip must not reach the wire)", got)
+	}
+	if second := parseTime(t, path); !second.Equal(first) {
+		t.Errorf("last_checked changed on skip: %v then %v", first, second)
+	}
+}
+
+func TestCacher_LastCheckedNotAdvancedOnFailure(t *testing.T) {
+	fs := &fakeServer{body: []byte("hello"), etag: `"lc4"`}
+	srv := httptest.NewServer(http.HandlerFunc(fs.handler))
+	defer srv.Close()
+
+	path := filepath.Join(t.TempDir(), "data.txt")
+	c := httpcache.New(srv.URL, path)
+	if _, err := c.Update(t.Context()); err != nil {
+		t.Fatalf("seed Update: %v", err)
+	}
+	first := parseTime(t, path)
+
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "nope", http.StatusInternalServerError)
+	})
+	failing := httpcache.New(srv.URL, path)
+	failing.FailureBackoff = -1 // no backoff gate; must reach the wire and fail
+	if _, err := failing.Update(t.Context()); err == nil {
+		t.Fatal("expected error from failing server")
+	}
+	// Failure recording itself is covered behaviorally by the backoff
+	// tests; what matters here is that last_checked did not advance.
+	if second := parseTime(t, path); !second.Equal(first) {
+		t.Errorf("last_checked advanced on failure: %v then %v", first, second)
+	}
+}
+
+func TestOutcome_String(t *testing.T) {
+	for outcome, want := range map[httpcache.Outcome]string{
+		httpcache.OutcomeUnknown:   "unknown",
+		httpcache.OutcomeSkip:      "skip",
+		httpcache.OutcomeUnchanged: "unchanged",
+		httpcache.OutcomeUpdated:   "updated",
+	} {
+		if got := outcome.String(); got != want {
+			t.Errorf("Outcome(%d).String() = %q, want %q", outcome, got, want)
+		}
 	}
 }

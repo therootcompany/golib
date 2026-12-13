@@ -56,8 +56,9 @@ const (
 //   - MinInterval: skips if Update was called within this duration (in-memory).
 //     Guards against tight poll loops hammering a rate-limited API.
 //
-// Caching — ETag, Last-Modified, and failure retry times are persisted to a
-// <path>.meta sidecar file so conditional GETs and backoff survive restarts.
+// Caching — ETag, Last-Modified, the last successful check time, and failure
+// retry times are persisted to a <path>.meta sidecar file so conditional GETs
+// and backoff survive restarts.
 //
 // Header — any values in Header are sent on every request. The stdlib
 // http.Client strips Authorization, WWW-Authenticate, and Cookie on
@@ -89,8 +90,40 @@ type Cacher struct {
 type cacheMeta struct {
 	ETag        string     `json:"etag,omitempty"`
 	LastMod     string     `json:"last_modified,omitempty"`
+	LastChecked *time.Time `json:"last_checked,omitempty"`
 	LastFailure *time.Time `json:"last_failure,omitempty"`
 	RetryAt     *time.Time `json:"retry_at,omitempty"`
+}
+
+// Outcome reports how an Update call resolved.
+type Outcome int
+
+const (
+	// OutcomeUnknown is the zero value. Update never returns it; seeing it
+	// means an unset outcome somewhere — an internal or developer error.
+	OutcomeUnknown Outcome = iota
+	// OutcomeSkip means a rate gate (MaxAge, FailureBackoff, RetryAt,
+	// MinInterval) prevented any HTTP request.
+	OutcomeSkip
+	// OutcomeUnchanged means the server confirmed the cached copy (304).
+	OutcomeUnchanged
+	// OutcomeUpdated means new content was downloaded (200).
+	OutcomeUpdated
+)
+
+func (o Outcome) String() string {
+	switch o {
+	case OutcomeUnknown:
+		return "unknown"
+	case OutcomeSkip:
+		return "skip"
+	case OutcomeUnchanged:
+		return "unchanged"
+	case OutcomeUpdated:
+		return "updated"
+	default:
+		return "unknown"
+	}
 }
 
 func (c *Cacher) metaPath() string { return c.Path + ".meta" }
@@ -191,34 +224,38 @@ func NewWith(url, path string, client *http.Client) *Cacher {
 }
 
 // Update sends a conditional GET and writes new content to Path if the server
-// responds with 200. Returns whether the file was updated.
+// responds with 200. Returns the outcome: whether a rate gate skipped the
+// check (OutcomeSkip), the server confirmed the cached copy
+// (OutcomeUnchanged), or new content was downloaded (OutcomeUpdated).
 //
 // MaxAge, FailureBackoff, and MinInterval are checked before making any HTTP request.
 // ctx cancels the in-flight request and any blocking body read.
 //
 // Safe to call concurrently — concurrent callers share a single in-flight
 // fetch (via singleflight) and all receive the same result.
-func (c *Cacher) Update(ctx context.Context) (updated bool, err error) {
-	type result struct {
-		updated bool
-		err     error
-	}
+func (c *Cacher) Update(ctx context.Context) (outcome Outcome, err error) {
 	v, _, _ := c.sf.Do("fetch", func() (any, error) {
-		u, err := c.fetch(ctx)
-		return result{u, err}, nil
+		o, err := c.fetch(ctx)
+		return resultOutcome{o, err}, nil
 	})
-	r := v.(result)
-	return r.updated, r.err
+	r := v.(resultOutcome)
+	return r.outcome, r.err
+}
+
+// resultOutcome carries the inner fetch result through singleflight.
+type resultOutcome struct {
+	outcome Outcome
+	err     error
 }
 
 // fetch is the inner serialized work. singleflight ensures only one runs at
 // a time, so the cacheMeta/lastChecked/metaLoaded fields don't need a mutex.
-func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
+func (c *Cacher) fetch(ctx context.Context) (outcome Outcome, err error) {
 	// Load sidecar once so conditional GETs and failure backoff work after a
 	// process restart.
 	if !c.metaLoaded {
 		if err := c.loadMeta(); err != nil {
-			return false, err
+			return OutcomeSkip, err
 		}
 		c.metaLoaded = true
 	}
@@ -226,14 +263,14 @@ func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
 	// MaxAge: file-mtime gate.
 	if c.MaxAge > 0 {
 		if info, statErr := os.Stat(c.Path); statErr == nil && time.Since(info.ModTime()) < c.MaxAge {
-			return false, nil
+			return OutcomeSkip, nil
 		}
 	}
 	// FailureBackoff: persisted failure gate. This prevents a stale file from
 	// causing a tight retry loop against a rate-limited server.
 	if c.RetryAt != nil {
 		if time.Now().Before(*c.RetryAt) {
-			return false, nil
+			return OutcomeSkip, nil
 		}
 	} else {
 		failureBackoff := c.FailureBackoff
@@ -241,14 +278,14 @@ func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
 			failureBackoff = c.MaxAge
 		}
 		if failureBackoff > 0 && c.LastFailure != nil && time.Since(*c.LastFailure) < failureBackoff {
-			return false, nil
+			return OutcomeSkip, nil
 		}
 	}
 
 	// MinInterval: in-memory last-checked gate.
 	if c.MinInterval > 0 && !c.lastChecked.IsZero() {
 		if time.Since(c.lastChecked) < c.MinInterval {
-			return false, nil
+			return OutcomeSkip, nil
 		}
 	}
 	c.lastChecked = time.Now()
@@ -262,13 +299,13 @@ func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
 	// Uniquely named temps installed by atomic rename: overlapping
 	// downloads are harmless, and a dead process can never block a fetch.
 	if err := os.MkdirAll(filepath.Dir(c.Path), 0o755); err != nil {
-		return false, err
+		return OutcomeSkip, err
 	}
 	tmpPattern := c.Path + ".tmp.*"
 	sweepOrphans(tmpPattern, defaultTimeout)
 	f, err := os.CreateTemp(filepath.Dir(c.Path), filepath.Base(c.Path)+".tmp.")
 	if err != nil {
-		return false, err
+		return OutcomeSkip, err
 	}
 	tmp := f.Name()
 	// Non-success paths must remove the temp file so it does not linger.
@@ -279,7 +316,7 @@ func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.URL, nil)
 	if err != nil {
-		return false, err
+		return OutcomeSkip, err
 	}
 
 	if c.ETag != "" {
@@ -296,21 +333,23 @@ func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return false, err
+		return OutcomeSkip, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusNotModified {
+		now := time.Now()
+		c.LastChecked = &now
 		c.LastFailure = nil
 		c.RetryAt = nil
 		if err := c.saveMeta(); err != nil {
-			return false, fmt.Errorf("%w for %s: %w", ErrSaveMeta, c.Path, err)
+			return OutcomeSkip, fmt.Errorf("%w for %s: %w", ErrSaveMeta, c.Path, err)
 		}
-		return false, nil
+		return OutcomeUnchanged, nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		retryAt = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-		return false, fmt.Errorf("%w %d fetching %s", ErrUnexpectedStatus, resp.StatusCode, c.safeURL())
+		return OutcomeSkip, fmt.Errorf("%w %d fetching %s", ErrUnexpectedStatus, resp.StatusCode, c.safeURL())
 	}
 
 	body := io.Reader(resp.Body)
@@ -320,16 +359,16 @@ func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
 	}
 	n, err := io.Copy(f, body)
 	if err != nil {
-		return false, err
+		return OutcomeSkip, err
 	}
 	if c.MaxBytes > 0 && n > c.MaxBytes {
-		return false, fmt.Errorf("%w (%d > %d) from %s", ErrBodyTooLarge, n, c.MaxBytes, c.safeURL())
+		return OutcomeSkip, fmt.Errorf("%w (%d > %d) from %s", ErrBodyTooLarge, n, c.MaxBytes, c.safeURL())
 	}
 	if n == 0 {
-		return false, fmt.Errorf("%w from %s", ErrEmptyResponse, c.safeURL())
+		return OutcomeSkip, fmt.Errorf("%w from %s", ErrEmptyResponse, c.safeURL())
 	}
 	if err := os.Rename(tmp, c.Path); err != nil {
-		return false, err
+		return OutcomeSkip, err
 	}
 
 	if etag := resp.Header.Get("ETag"); etag != "" {
@@ -338,13 +377,15 @@ func (c *Cacher) fetch(ctx context.Context) (updated bool, err error) {
 	if lm := resp.Header.Get("Last-Modified"); lm != "" {
 		c.LastMod = lm
 	}
+	now := time.Now()
+	c.LastChecked = &now
 	c.LastFailure = nil
 	c.RetryAt = nil
 	if err := c.saveMeta(); err != nil {
-		return true, fmt.Errorf("%w for %s: %w", ErrSaveMeta, c.Path, err)
+		return OutcomeUpdated, fmt.Errorf("%w for %s: %w", ErrSaveMeta, c.Path, err)
 	}
 
-	return true, nil
+	return OutcomeUpdated, nil
 }
 
 func (c *Cacher) recordFailure(err error, retryAt *time.Time) error {
