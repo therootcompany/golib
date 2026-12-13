@@ -1,6 +1,8 @@
 package csvx
 
 import (
+	"bytes"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -262,5 +264,81 @@ func TestBoolishTimestamp(t *testing.T) {
 	}
 	if !v.Valid || !v.Bool || v.Timestamp.IsZero() {
 		t.Fatalf("expected valid+true+timestamp, got %+v", v)
+	}
+}
+
+func TestInt32Nullable(t *testing.T) {
+	// Nullability contract: invalid <-> nil/empty/"null" across the
+	// three formats.
+	var z Int32
+	if v, _ := z.Value(); v != nil {
+		t.Fatalf("null Value: %v", v)
+	}
+	var zc Int32
+	if err := zc.UnmarshalCSV(nil); err != nil || zc.Valid {
+		t.Fatalf("null CSV: %+v %v", zc, err)
+	}
+	if jb, _ := z.MarshalJSON(); string(jb) != "null" {
+		t.Fatalf("null JSON: %s", jb)
+	}
+	var zj Int32
+	if err := json.Unmarshal([]byte("null"), &zj); err != nil || zj.Valid {
+		t.Fatalf("null JSON parse: %+v %v", zj, err)
+	}
+
+	// Scan dispatch over the shapes drivers and CSV produce.
+	for _, in := range []any{int32(7), int(7), int64(7), "7", []byte("7")} {
+		var s Int32
+		if err := s.Scan(in); err != nil || !s.Valid || s.Int32 != 7 {
+			t.Fatalf("Scan(%v): %+v %v", in, s, err)
+		}
+	}
+	var sn Int32
+	if err := sn.Scan(nil); err != nil || sn.Valid {
+		t.Fatalf("Scan(nil): %+v %v", sn, err)
+	}
+
+	// Out-of-range input is rejected, not truncated: the range check
+	// (int64 case) and the bit size passed to ParseInt (string case)
+	// are csvx behavior.
+	var so Int32
+	if err := so.Scan(int64(1) << 40); err == nil {
+		t.Fatal("Scan int64 overflow: want error")
+	}
+	if err := so.Scan("99999999999"); err == nil {
+		t.Fatal("Scan string overflow: want error")
+	}
+}
+
+// TestInt16Int32StructRoundtrip exercises the path consumers actually
+// use: csvx.Serialize/Parse picking up the CSV marshalers on a struct
+// with Int16/Int32 fields, including nulls.
+func TestInt16Int32StructRoundtrip(t *testing.T) {
+	type row struct {
+		Name    string
+		Small   Int16
+		Big     Int32
+		Missing Int32
+	}
+	in := []row{
+		{Name: "a", Small: Int16{Int16: -300, Valid: true}, Big: Int32{Int32: 70000, Valid: true}},
+		{Name: "b", Big: Int32{Int32: 0, Valid: true}},
+	}
+
+	var buf bytes.Buffer
+	if err := Serialize(&buf, in, "csv"); err != nil {
+		t.Fatalf("Serialize: %v", err)
+	}
+	out, err := Parse[row](&buf, "csv")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(out) != len(in) {
+		t.Fatalf("got %d rows, want %d", len(out), len(in))
+	}
+	for i := range in {
+		if out[i] != in[i] {
+			t.Fatalf("row %d: got %+v, want %+v", i, out[i], in[i])
+		}
 	}
 }
