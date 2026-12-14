@@ -213,6 +213,16 @@ func TestLoadCSVDetection(t *testing.T) {
 	}
 }
 
+func TestParseFileTxtAndDat(t *testing.T) {
+	body := "# comment\n192.0.2.1,local\nexample.com\n"
+	for _, name := range []string{"allowed.txt", "allowed.dat"} {
+		got, err := parseFile(name, strings.NewReader(body))
+		if err != nil || len(got) != 2 || got[0] != "192.0.2.1" || got[1] != "example.com" {
+			t.Fatalf("%s entries=%#v err=%v", name, got, err)
+		}
+	}
+}
+
 func TestParseFileDefaultsToComma(t *testing.T) {
 	got, err := parseFile("", strings.NewReader("192.0.2.7\n192.0.2.8\n"))
 	if err != nil || len(got) != 2 || got[0] != "192.0.2.7" || got[1] != "192.0.2.8" {

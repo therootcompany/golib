@@ -297,8 +297,8 @@ func Parse(r CSVReader) ([]string, error) {
 	}
 }
 
-// parseFile reads r as TSV when name ends in .tsv, and comma-delimited
-// otherwise.
+// parseFile reads r as TSV when name ends in .tsv; .csv, .txt, and .dat
+// (and anything else) read as CSV with comments.
 func parseFile(name string, r io.Reader) ([]string, error) {
 	var comma rune = ','
 	if strings.ToLower(filepath.Ext(name)) == ".tsv" {
