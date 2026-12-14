@@ -202,7 +202,7 @@ func main() {
 		cacher.FailureBackoff = defaultFailureBackoff
 		cacher.Header = authHeader
 		t := time.Now()
-		outcome, err := cacher.Update(ctx)
+		outcome, _, err := cacher.Update(ctx)
 		if err != nil {
 			logger.Error("edition failed",
 				"edition", edition,

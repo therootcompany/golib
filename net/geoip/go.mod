@@ -5,7 +5,7 @@ go 1.26.5
 require (
 	github.com/oschwald/geoip2-golang v1.13.0
 	github.com/therootcompany/golib/https v0.9.0
-	github.com/therootcompany/golib/net/httpcache v0.7.0
+	github.com/therootcompany/golib/net/httpcache v0.8.0
 	github.com/therootcompany/golib/sync/cacheable v0.1.0
 )
 

@@ -286,7 +286,7 @@ func (f *GeoIPDB) Update(ctx context.Context) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		o, err := cacher.Update(ctx)
+		o, _, err := cacher.Update(ctx)
 		if err != nil {
 			return false, err
 		}
