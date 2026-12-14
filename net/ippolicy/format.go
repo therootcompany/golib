@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-func log() *slog.Logger { return slog.Default().WithGroup("ippolicy") }
+func log() *slog.Logger { return slog.Default().With("component", "ippolicy") }
 
 func commaify(n int) string {
 	s := strconv.Itoa(n)

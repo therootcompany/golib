@@ -61,7 +61,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/mail"
@@ -82,6 +82,8 @@ import (
 	"github.com/therootcompany/golib/net/geoip"
 	"github.com/therootcompany/golib/net/ippolicy"
 )
+
+func log() *slog.Logger { return slog.Default().With("component", "formmailer") }
 
 const (
 	maxFormSize = 10 * 1024
@@ -376,7 +378,7 @@ func (fm *FormMailer) Run(ctx context.Context) error {
 		var err error
 		blocklistSet, err = ippolicy.NewIPPrefixSet(ctx, fm.BlocklistRepo, filepath.Join(fm.CacheDir, "bitwire-it"), fm.BlocklistPaths, fm.RefreshInterval)
 		if err != nil {
-			log.Printf("blocklist: %v", err)
+			log().Error("blocklist init failed", "err", err)
 			blocklistSet = nil
 		}
 	}
@@ -410,7 +412,7 @@ func (fm *FormMailer) Run(ctx context.Context) error {
 	if confExists {
 		if _, err := os.Stat(fm.GeoIPConfPath); err != nil {
 			confExists = false
-			log.Printf("geoip: configured conf %s not found; falling back to poll mode", fm.GeoIPConfPath)
+			log().Warn("geoip conf not found; falling back to poll mode", "conf", fm.GeoIPConfPath)
 		}
 	}
 	if !confExists {
@@ -431,7 +433,7 @@ func (fm *FormMailer) Run(ctx context.Context) error {
 		var ferr error
 		geoDB, ferr = geoip.NewGeoIPDB(fm.GeoIPConfPath)
 		if ferr != nil {
-			log.Printf("geoip: %v", ferr)
+			log().Error("geoip init failed", "err", ferr)
 		} else {
 			geoDB.Dir = geoDir
 			geoDB.BaseURL = fm.GeoIPBaseURL
@@ -459,7 +461,7 @@ func (fm *FormMailer) Run(ctx context.Context) error {
 		t := time.Now()
 		if _, err := blocklistSet.Load(fm.ctx, true); err != nil {
 			fmt.Fprintln(os.Stderr)
-			log.Printf("blocklist: %v", err)
+			log().Error("blocklist sync failed", "err", err)
 		} else {
 			sz := 0
 			if v := blocklistSet.Current(); v != nil {
@@ -476,7 +478,7 @@ func (fm *FormMailer) Run(ctx context.Context) error {
 		t := time.Now()
 		if _, err := geoDB.Load(fm.ctx, true); err != nil {
 			fmt.Fprintln(os.Stderr)
-			log.Printf("geoip: %v", err)
+			log().Error("geoip load failed", "err", err)
 		} else {
 			fmt.Fprintf(os.Stderr, "%s\n", time.Since(t).Round(time.Millisecond))
 			close(fm.geoReady)
@@ -557,7 +559,7 @@ func (fm *FormMailer) Run(ctx context.Context) error {
 	// Wait for shutdown or error.
 	select {
 	case <-fm.ctx.Done():
-		log.Printf("shutdown: %v", fm.ctx.Err())
+		log().Info("shutdown", "err", fm.ctx.Err())
 	case err := <-fm.serverErr:
 		if err != nil {
 			return fmt.Errorf("listen: %w", err)
@@ -568,7 +570,7 @@ func (fm *FormMailer) Run(ctx context.Context) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := fm.server.Shutdown(shutdownCtx); err != nil {
-		log.Printf("shutdown: %v", err)
+		log().Warn("shutdown error", "err", err)
 	}
 
 	// Stop shared caches.
@@ -649,7 +651,7 @@ func (fm *FormMailer) healthz(
 func (fm *FormMailer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	fm.once.Do(fm.init)
 	if fm.initErr != nil {
-		log.Printf("contact form: misconfigured: %v", fm.initErr)
+		log().Error("contact form misconfigured", "err", fm.initErr)
 		http.Error(w, "contact form misconfigured", http.StatusInternalServerError)
 		return
 	}
@@ -672,14 +674,14 @@ func (fm *FormMailer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if fm.blocklistSet != nil {
 		go func() {
 			if _, err := fm.blocklistSet.Load(fm.ctx, false); err != nil && !errors.Is(err, context.Canceled) {
-				log.Printf("blocklist refresh: %v", err)
+				log().Warn("blocklist refresh failed", "err", err)
 			}
 		}()
 	}
 	if fm.geoDB != nil {
 		go func() {
 			if _, err := fm.geoDB.Load(fm.ctx, false); err != nil && !errors.Is(err, context.Canceled) {
-				log.Printf("geoip refresh: %v", err)
+				log().Warn("geoip refresh failed", "err", err)
 			}
 		}()
 	}
@@ -761,16 +763,16 @@ func (fm *FormMailer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	email := values[fm.emailIdx]
 
-	var logBuf strings.Builder
-	fmt.Fprintf(&logBuf, "contact form: ip=%s", ipStr)
+	attrs := make([]any, 0, 2*len(fm.Fields)+2)
+	attrs = append(attrs, "ip", ipStr)
 	for i, f := range fm.Fields {
 		v := values[i]
 		if len(v) > 100 {
 			v = v[:100]
 		}
-		fmt.Fprintf(&logBuf, " %s=%q", f.Label, v)
+		attrs = append(attrs, f.Label, v)
 	}
-	log.Print(logBuf.String())
+	log().Info("contact form submission", attrs...)
 
 	subject := strings.ReplaceAll(fm.Subject, "{.Email}", email)
 	var body strings.Builder
@@ -788,11 +790,11 @@ func (fm *FormMailer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	)
 
 	if err := fm.sendMail(r.Context(), msg); err != nil {
-		log.Printf("contact form: smtp error: %v", err)
+		log().Error("contact form smtp error", "err", err)
 		http.Error(w, "failed to send — please try again later", http.StatusInternalServerError)
 		return
 	}
-	log.Printf("contact form: sent ip=%s from=%q to=%s", ipStr, email, strings.Join(fm.SMTPTo, ","))
+	log().Info("contact form sent", "ip", ipStr, "from", email, "to", strings.Join(fm.SMTPTo, ","))
 
 	w.Header().Set("Content-Type", fm.contentType())
 	_, _ = w.Write(fm.successBody())
@@ -924,7 +926,7 @@ func (fm *FormMailer) allow(ipStr string) bool {
 	fm.mu.Unlock()
 
 	if !lim.Allow() {
-		log.Printf("contact form: rate limited ip=%s", ipStr)
+		log().Warn("contact form rate limited", "ip", ipStr)
 		return false
 	}
 	return true
