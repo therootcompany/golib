@@ -6,7 +6,7 @@ URLs, and Google Sheets.
 ## Features
 
 - **Local files**: the file extension chooses the delimiter — `.tsv` reads
-  as TSV, everything else reads as CSV.
+  as TSV; `.csv`, `.txt`, and `.dat` read as CSV with comments.
 - **HTTP(S) URLs**: fetched with conditional GET (ETag / Last-Modified),
   cached to disk, and refreshed periodically. The cache survives process
   restarts.
