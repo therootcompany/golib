@@ -7,10 +7,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"net/netip"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	"golang.org/x/term"
 
@@ -157,7 +161,7 @@ func main() {
 		cfg.smtpPass = pass
 	}
 
-	// Build FormMailer — all blocklist/GeoIP setup is handled by Run().
+	// Build FormMailer — Prepare initializes the blocklist/GeoIP sources.
 	fields := []formmailer.Field{
 		{Label: "Name", FormName: "input_1", Kind: formmailer.KindText},
 		{Label: "Email", FormName: "input_3", Kind: formmailer.KindEmail},
@@ -196,9 +200,99 @@ func main() {
 		Burst:            burstSize,
 	}
 
-	if err := fm.Run(context.Background()); err != nil {
-		log.Fatalf("server: %v", err)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := fm.Prepare(ctx); err != nil {
+		// Legacy degraded semantics: log and serve with whatever loaded.
+		log.Printf("prepare: %v (serving degraded)", err)
 	}
+	defer func() { _ = fm.Close() }()
+
+	fmt.Printf("formmailer listening on http://%s\n", fm.ListenAddr)
+	fmt.Printf("Forwarding submissions from %s → %s via %s\n",
+		fm.SMTPFrom, strings.Join(fm.SMTPTo, ","), fm.SMTPHost)
+	fmt.Printf("Rate limit: ~%d req/min per IP (burst %d)\n", fm.RPM, fm.Burst)
+	if fm.BlocklistRepo != "" {
+		fmt.Println("Blocklist: enabled")
+	}
+	switch fm.GeoIPMode() {
+	case "download":
+		fmt.Printf("GeoIP: download mode (conf=%s, dir=%s)\n", fm.GeoIPConfPath, fm.GeoIPDir)
+	case "poll":
+		fmt.Printf("GeoIP: poll mode (dir=%s)\n", fm.GeoIPDir)
+	}
+	if len(fm.AllowedCountries) > 0 {
+		fmt.Printf("Country gate: %s\n", strings.Join(fm.AllowedCountries, ", "))
+	}
+	fmt.Println("CTRL+C to stop")
+
+	mux := http.NewServeMux()
+	contact := dropRU(fm, "input_3", fm.SuccessBody, fm.ContentType)
+	mux.Handle("POST /contact", contact)
+	mux.Handle("POST /contact/", contact)
+	mux.Handle("GET /healthz", fm.Healthz())
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintln(w, "formmailer server running. POST form data to /contact")
+	})
+
+	srv := &http.Server{
+		Addr:              fm.ListenAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 16, // 64KB
+	}
+
+	serverErr := make(chan error, 1)
+	go func() {
+		err := srv.ListenAndServe()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+		}
+		close(serverErr)
+	}()
+
+	select {
+	case <-ctx.Done():
+	case err := <-serverErr:
+		if err != nil {
+			log.Fatalf("listen: %v", err)
+		}
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("shutdown: %v", err)
+	}
+}
+
+// dropRU returns a handler that silently returns the success body for
+// submissions whose email (the emailForm input) ends with ".ru" — legacy
+// spam-trap behavior from the original form. All other submissions fall
+// through to h.
+func dropRU(h http.Handler, emailForm string, successBody func() []byte, contentType string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// ParseMultipartForm is safe to call twice; formmailer will see the
+		// already-parsed form. Use a bounded reader to match formmailer's cap.
+		r.Body = http.MaxBytesReader(w, r.Body, 10*1024)
+		if err := r.ParseMultipartForm(10 * 1024); err == nil {
+			email := strings.ToLower(strings.TrimSpace(r.FormValue(emailForm)))
+			if strings.HasSuffix(email, ".ru") {
+				if contentType != "" {
+					w.Header().Set("Content-Type", contentType)
+				}
+				if successBody != nil {
+					_, _ = w.Write(successBody())
+				}
+				return
+			}
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 // hotReload returns a function that re-reads path on each call, falling back
