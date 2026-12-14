@@ -7,8 +7,6 @@
 package iplist
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -162,11 +160,12 @@ func readSource(ctx context.Context, source, cacheDir string, seen map[string]st
 		}
 	}
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		body, err := os.ReadFile(source)
+		f, err := os.Open(source)
 		if err != nil {
 			return nil, fmt.Errorf("read source %q: %w", source, err)
 		}
-		return Parse(bytes.NewReader(body))
+		defer f.Close()
+		return parseFile(source, f)
 	}
 	key := parsed.String()
 	if _, ok := seen[key]; ok {
@@ -183,11 +182,11 @@ func readSource(ctx context.Context, source, cacheDir string, seen map[string]st
 		header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(parsed.User.Username()+":"+password)))
 		parsed.User = nil
 	}
-	// Prefer TSV but accept CSV and generic content.
-	header.Set("Accept", "text/tab-separated-values, text/csv;q=0.5, */*;q=0.1")
+	// Prefer TSV; accept CSV, plain, and generic content.
+	header.Set("Accept", "text/tab-separated-values, text/csv;q=0.75, text/plain;q=0.5, */*;q=0.1")
 
 	digest := sha256.Sum256([]byte(key))
-	cachePath := filepath.Join(cacheDir, "ip-sources", hex.EncodeToString(digest[:8])+".tsv")
+	cachePath := filepath.Join(cacheDir, "ip-sources", hex.EncodeToString(digest[:8])+".dat")
 
 	// Ensure the cache directory exists before httpcache tries to write.
 	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
@@ -202,18 +201,27 @@ func readSource(ctx context.Context, source, cacheDir string, seen map[string]st
 	cache.Header = header
 	cache.MaxAge = defaultMaxAge
 	cache.MaxBytes = defaultMaxBytes
-	if _, fetchErr := cache.Update(ctx); fetchErr != nil {
+	_, meta, fetchErr := cache.Update(ctx)
+	if fetchErr != nil {
 		// No previous cache to fall back on — propagate the fetch error.
 		if previousErr != nil {
 			return nil, fmt.Errorf("fetch %s: %w", safeURL(source), fetchErr)
 		}
 		// Previous cache exists — fall through and read it instead.
 	}
-	body, err := os.ReadFile(cachePath)
-	if err != nil {
-		return nil, fmt.Errorf("read cached source %s: %w", safeURL(source), err)
+
+	// The sidecar records the response's Content-Type; plain or undeclared
+	// content reads as comma-delimited.
+	var comma rune = ','
+	if strings.Contains(meta.ContentType, "tab-separated") {
+		comma = '\t'
 	}
-	entries, err := Parse(bytes.NewReader(body))
+	f, err := os.Open(cachePath)
+	if err != nil {
+		return nil, fmt.Errorf("open cached source %s: %w", safeURL(source), err)
+	}
+	defer f.Close()
+	entries, err := parseWith(comma, f)
 	if err != nil {
 		// Fetch succeeded but produced unparseable content. If we had a
 		// previous cache, restore it so the next call can retry cleanly.
@@ -258,79 +266,57 @@ func restoreCache(cachePath string, data []byte) error {
 	return nil
 }
 
-// Parse reads TSV or CSV data from r and returns the first column of each
-// row. Blank lines, comments (lines starting with #), and an optional header
-// on the first line are ignored. The header is recognized when the first
-// column is "network" or "source" (case-insensitive). Other columns are
-// treated as labels and discarded.
-//
-// The format is auto-detected: if the first non-empty, non-comment line
-// contains a tab character, TSV is assumed; otherwise CSV is used.
-func Parse(r io.Reader) ([]string, error) {
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return nil, fmt.Errorf("read input: %w", err)
-	}
-	if isTSV(data) {
-		return parseTSV(bytes.NewReader(data))
-	}
-	return parseCSV(bytes.NewReader(data))
+// CSVReader is the Read() slice of *encoding/csv.Reader that Parse uses.
+type CSVReader interface {
+	Read() ([]string, error)
 }
 
-// isTSV heuristically detects TSV format by checking whether the first
-// non-empty, non-comment line contains a tab character.
-func isTSV(data []byte) bool {
-	for line := range bytes.SplitSeq(data, []byte("\n")) {
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) == 0 || bytes.HasPrefix(trimmed, []byte("#")) {
-			continue
-		}
-		return bytes.ContainsRune(line, '\t')
-	}
-	return false
-}
-
-func isHeader(value string) bool {
-	return strings.EqualFold(value, "network") || strings.EqualFold(value, "source")
-}
-
-func parseTSV(r io.Reader) ([]string, error) {
-	scanner := bufio.NewScanner(r)
+// Parse streams records from r and returns the first column of each.
+// Blank records and a leading "network"/"source" header are skipped.
+func Parse(r CSVReader) ([]string, error) {
 	entries := make([]string, 0)
-	for line := 1; scanner.Scan(); line++ {
-		col, _, _ := strings.Cut(scanner.Text(), "\t")
-		value := strings.TrimSpace(col)
-		if value == "" || strings.HasPrefix(value, "#") || (line == 1 && isHeader(value)) {
-			continue
+	for {
+		record, err := r.Read()
+		if err == io.EOF {
+			return entries, nil
 		}
-		entries = append(entries, value)
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-	return entries, nil
-}
-
-func parseCSV(r io.Reader) ([]string, error) {
-	cr := csv.NewReader(r)
-	cr.FieldsPerRecord = -1 // allow variable column counts
-	cr.Comment = '#'
-	records, err := cr.ReadAll()
-	if err != nil {
-		return nil, err
-	}
-	entries := make([]string, 0, len(records))
-	for i, record := range records {
+		if err != nil {
+			return nil, fmt.Errorf("read record: %w", err)
+		}
 		if len(record) == 0 {
 			continue
 		}
 		value := strings.TrimSpace(record[0])
-		if value == "" || (i == 0 && isHeader(value)) {
+		if value == "" || strings.HasPrefix(value, "#") {
+			continue
+		}
+		if len(entries) == 0 && isHeader(value) {
 			continue
 		}
 		entries = append(entries, value)
 	}
-	return entries, nil
+}
+
+// parseFile reads r as TSV when name ends in .tsv, and comma-delimited
+// otherwise.
+func parseFile(name string, r io.Reader) ([]string, error) {
+	var comma rune = ','
+	if strings.ToLower(filepath.Ext(name)) == ".tsv" {
+		comma = '\t'
+	}
+	return parseWith(comma, r)
+}
+
+func parseWith(comma rune, r io.Reader) ([]string, error) {
+	cr := csv.NewReader(r)
+	cr.Comma = comma
+	cr.Comment = '#'
+	cr.FieldsPerRecord = -1 // allow variable column counts
+	return Parse(cr)
+}
+
+func isHeader(value string) bool {
+	return strings.EqualFold(value, "network") || strings.EqualFold(value, "source")
 }
 
 func safeURL(raw string) string {

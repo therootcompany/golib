@@ -9,17 +9,47 @@ import (
 	"testing"
 )
 
-func TestParseTSV(t *testing.T) {
-	got, err := Parse(strings.NewReader("network\tnote\n# comment\n192.0.2.1\tlocal\nexample.com\n"))
+func TestParseFileByExtension(t *testing.T) {
+	// Read as TSV this yields "192.0.2.1,local", an invalid entry.
+	commaBody := "network,note\n# comment\n192.0.2.1,local\tlabel\n10.0.0.0/8,internal\n"
+
+	got, err := parseFile("allowed.csv", strings.NewReader(commaBody))
+	if err != nil || len(got) != 2 || got[0] != "192.0.2.1" || got[1] != "10.0.0.0/8" {
+		t.Fatalf("csv entries=%#v err=%v", got, err)
+	}
+
+	tabBody := "network\tnote\n# comment\n192.0.2.1\tlocal\nexample.com\n"
+	got, err = parseFile("allowed.tsv", strings.NewReader(tabBody))
 	if err != nil || len(got) != 2 || got[0] != "192.0.2.1" || got[1] != "example.com" {
+		t.Fatalf("tsv entries=%#v err=%v", got, err)
+	}
+
+	got, err = parseFile("allowed", strings.NewReader("192.0.2.1,local\nexample.com\n"))
+	if err != nil || len(got) != 2 || got[0] != "192.0.2.1" || got[1] != "example.com" {
+		t.Fatalf("default entries=%#v err=%v", got, err)
+	}
+}
+
+func TestParseFileSkipsHeaderAfterComment(t *testing.T) {
+	got, err := parseFile("allowed.tsv", strings.NewReader("# managed by ops\nnetwork\tnote\n192.0.2.1\tlocal\n"))
+	if err != nil || len(got) != 1 || got[0] != "192.0.2.1" {
 		t.Fatalf("entries=%#v err=%v", got, err)
 	}
 }
 
-func TestParseCSV(t *testing.T) {
-	got, err := Parse(strings.NewReader("network,note\n# comment\n192.0.2.1,local\nexample.com\n"))
-	if err != nil || len(got) != 2 || got[0] != "192.0.2.1" || got[1] != "example.com" {
-		t.Fatalf("entries=%#v err=%v", got, err)
+func TestLoadLocalFileUsesExtensionParser(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "allowed.csv")
+	body := "192.0.2.1,local\tlabel\n10.0.0.0/8,internal\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(t.Context(), path, dir, nil)
+	if err != nil {
+		t.Fatalf("err=%v", err)
+	}
+	if len(got) != 2 || got[0] != "192.0.2.1" || got[1] != "10.0.0.0/8" {
+		t.Fatalf("entries=%#v", got)
 	}
 }
 
@@ -58,6 +88,42 @@ func TestLoadRejectsInvalidEntry(t *testing.T) {
 	_, err := Load(t.Context(), path, dir, nil)
 	if err == nil {
 		t.Fatal("expected error for invalid entry, got nil")
+	}
+}
+
+func TestLoadSelectsDelimiterFromContentType(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/tab-separated-values")
+		_, _ = w.Write([]byte("192.0.2.1\tlocal\n192.0.2.2\tremote\n"))
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	got, err := Load(t.Context(), srv.URL, cacheDir, nil)
+	if err != nil || len(got) != 2 || got[0] != "192.0.2.1" || got[1] != "192.0.2.2" {
+		t.Fatalf("entries=%#v err=%v", got, err)
+	}
+	dat, err := filepath.Glob(filepath.Join(cacheDir, "ip-sources", "*.dat"))
+	if err != nil || len(dat) != 1 {
+		t.Fatalf("dat cache files=%v err=%v", dat, err)
+	}
+}
+
+func TestLoadNamesPlainCacheDat(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("192.0.2.1\n192.0.2.2\n"))
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	got, err := Load(t.Context(), srv.URL, cacheDir, nil)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("entries=%#v err=%v", got, err)
+	}
+	dat, err := filepath.Glob(filepath.Join(cacheDir, "ip-sources", "*.dat"))
+	if err != nil || len(dat) != 1 {
+		t.Fatalf("dat cache files=%v err=%v", dat, err)
 	}
 }
 
@@ -104,7 +170,7 @@ func TestLoadURLAuthCacheAndNested(t *testing.T) {
 	if err != nil || !authOK || len(got) != 1 || got[0] != "192.0.2.2" {
 		t.Fatalf("auth=%v entries=%#v err=%v", authOK, got, err)
 	}
-	matches, err := filepath.Glob(filepath.Join(cacheDir, "ip-sources", "*.tsv"))
+	matches, err := filepath.Glob(filepath.Join(cacheDir, "ip-sources", "*.dat"))
 	if err != nil || len(matches) != 2 {
 		t.Fatalf("cache files=%v err=%v", matches, err)
 	}
@@ -144,5 +210,12 @@ func TestLoadCSVDetection(t *testing.T) {
 	}
 	if len(got) != 2 || got[0] != "192.0.2.1" || got[1] != "10.0.0.0/8" {
 		t.Fatalf("entries=%#v", got)
+	}
+}
+
+func TestParseFileDefaultsToComma(t *testing.T) {
+	got, err := parseFile("", strings.NewReader("192.0.2.7\n192.0.2.8\n"))
+	if err != nil || len(got) != 2 || got[0] != "192.0.2.7" || got[1] != "192.0.2.8" {
+		t.Fatalf("entries=%#v err=%v", got, err)
 	}
 }

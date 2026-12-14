@@ -5,7 +5,8 @@ URLs, and Google Sheets.
 
 ## Features
 
-- **Local files**: TSV or CSV, auto-detected by content.
+- **Local files**: the file extension chooses the delimiter — `.tsv` reads
+  as TSV, everything else reads as CSV.
 - **HTTP(S) URLs**: fetched with conditional GET (ETag / Last-Modified),
   cached to disk, and refreshed periodically. The cache survives process
   restarts.
@@ -17,10 +18,8 @@ URLs, and Google Sheets.
   (`https://user:pass@host/path`) are extracted and sent via the
   `Authorization` header. The URL is stripped of credentials before
   being used as a cache key or included in error messages.
-- **Content negotiation**: sends `Accept: text/tab-separated-values,
-  text/csv;q=0.5` so well-behaved servers return TSV. Format is
-  auto-detected from the response content (TSV if the first data line
-  contains a tab, otherwise CSV).
+- **Content negotiation**: supports TSV, falling back to the CSV parser for
+  CSV, plain text, and unknown content types.
 - **Entry validation**: each non-URL entry must be an IP address, CIDR
   range, or domain name. Invalid entries cause an error.
 

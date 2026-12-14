@@ -48,7 +48,7 @@ func TestRefreshRestoresLastGoodBody(t *testing.T) {
 	bodies := []string{good, bad}
 
 	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		i := int(hits.Load())
 		if i >= len(bodies) {
 			i = len(bodies) - 1
