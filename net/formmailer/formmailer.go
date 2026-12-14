@@ -6,10 +6,9 @@
 // must be KindEmail — its value is used for Reply-To, Subject substitution,
 // and the MX check.
 //
-// Typical self-contained setup (Run):
+// Typical setup — the caller owns listen, signals, and policy:
 //
 //	fm := &formmailer.FormMailer{
-//	    ListenAddr:    ":3081",
 //	    SMTPHost:      "smtp.example.com:587",
 //	    SMTPFrom:      "noreply@example.com",
 //	    SMTPTo:        []string{"contact@example.com"},
@@ -17,41 +16,26 @@
 //	    SMTPPass:      os.Getenv("SMTP_PASS"),
 //	    Subject:       "Contact from {.Email}",
 //	    BlocklistRepo: "https://github.com/bitwire-it/ipblocklist.git",
-//	    CacheDir:      "", // defaults to ~/.cache
-//	    GeoIPConfPath: "", // defaults to ./GeoIP.conf or ~/.config/maxmind/GeoIP.conf
-//	    SuccessBody:   successHTML,
-//	    ErrorBody:     errorHTML,
 //	    Fields: []formmailer.Field{
 //	        {Label: "Name",    FormName: "input_1", Kind: formmailer.KindText},
 //	        {Label: "Email",   FormName: "input_3", Kind: formmailer.KindEmail},
-//	        {Label: "Phone",   FormName: "input_4", Kind: formmailer.KindPhone},
-//	        {Label: "Company", FormName: "input_5", Kind: formmailer.KindText},
-//	        {Label: "Budget",  FormName: "input_8", Kind: formmailer.KindText},
 //	        {Label: "Message", FormName: "input_7", Kind: formmailer.KindMessage},
 //	    },
 //	    AllowedCountries: []string{"US", "CA"},
 //	}
-//	if err := fm.Run(ctx); err != nil {
+//	if err := fm.Prepare(ctx); err != nil {
+//	    // Decide policy: exit, or log and serve degraded.
 //	    log.Fatal(err)
 //	}
+//	defer fm.Close()
 //
-// Programmatic setup (composable):
+//	mux := http.NewServeMux()
+//	mux.Handle("POST /contact", fm)
+//	mux.Handle("GET /healthz", fm.Healthz())
+//	log.Fatal(http.ListenAndServe(fm.ListenAddr, mux))
 //
-//	fm := &formmailer.FormMailer{
-//	    SMTPHost: "smtp.example.com:587",
-//	    SMTPFrom: "noreply@example.com",
-//	    SMTPTo:   []string{"contact@example.com"},
-//	    SMTPUser: "noreply@example.com",
-//	    SMTPPass: os.Getenv("SMTP_PASS"),
-//	    Subject:  "Contact from {.Email}",
-//	    Fields: []formmailer.Field{
-//	        {Label: "Name",    FormName: "input_1", Kind: formmailer.KindText},
-//	        {Label: "Email",   FormName: "input_3", Kind: formmailer.KindEmail},
-//	    },
-//	    SuccessBody: successHTML,
-//	    ErrorBody:   errorHTML,
-//	}
-//	http.Handle("POST /contact", fm)
+// Pass Blocklist/Geo directly to supply your own sources instead of the
+// config-driven ones; Prepare uses them as-is and Close leaves them alone.
 package formmailer
 
 import (
@@ -68,13 +52,11 @@ import (
 	"net/netip"
 	"net/smtp"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -255,56 +237,35 @@ type FormMailer struct {
 	// loaded.
 	AllowedCountries []string
 
-	// --- Programmatic setup (alternative to Run) ---
+	// --- Programmatic sources (optional) ---
 
-	// Blacklist — if set, matching IPs are rejected before any other
-	// processing. Ignored when using Run (which builds its own).
+	// Blacklist — if set, Prepare uses it instead of building one from
+	// BlocklistRepo. Close leaves it to the caller.
 	Blacklist *ippolicy.IPPrefixSet
-	// Geo — required when AllowedCountries is set and using programmatic
-	// setup. Provides the GeoLite2 City/ASN databases used for country
-	// lookup. Ignored when using Run (which builds its own).
+	// Geo — if set, Prepare uses it instead of selecting a GeoIP mode.
+	// Close leaves it to the caller.
 	Geo *geoip.GeoIPDB
 
 	// --- Internal state ---
 
-	once     sync.Once
-	initErr  error
 	emailIdx int // index into Fields of the KindEmail entry
 	mu       sync.Mutex
 	limiters map[string]*limiterEntry
 	reqCount uint64
 
-	// Run-only state
+	// Prepared state (set by Prepare).
 	blocklistSet   *ippolicy.IPPrefixSet
 	geoDB          *geoip.GeoIPDB
-	server         *http.Server
-	serverErr      chan error
+	geoMode        string // "download", "poll", or "disabled"
+	builtBlocklist bool   // blocklistSet was created by Prepare
+	builtGeo       bool   // geoDB was created by Prepare
 	ctx            context.Context
 	cancel         context.CancelFunc
-	blocklistReady chan struct{} // closed when blocklist is first loaded
-	geoReady       chan struct{} // closed when geoip is first loaded
 }
 
 type limiterEntry struct {
 	lim      *rate.Limiter
 	lastUsed time.Time
-}
-
-func (fm *FormMailer) init() {
-	fm.limiters = make(map[string]*limiterEntry)
-	fm.emailIdx = -1
-	for i, f := range fm.Fields {
-		if f.Kind == KindEmail {
-			if fm.emailIdx >= 0 {
-				fm.initErr = ErrNoEmailField
-				return
-			}
-			fm.emailIdx = i
-		}
-	}
-	if fm.emailIdx < 0 {
-		fm.initErr = ErrNoEmailField
-	}
 }
 
 func (fm *FormMailer) successBody() []byte {
@@ -335,20 +296,19 @@ func (fm *FormMailer) contentType() string {
 	return "text/plain; charset=utf-8"
 }
 
-// Run starts the formmailer server with its own blocklist and GeoIP data
-// sources. It blocks until ctx is done or a fatal error occurs.
+// Prepare validates the configuration, initializes the blocklist and GeoIP
+// sources, and performs their first synchronous load. It never listens,
+// prints, or handles signals: the caller decides what to serve and how.
 //
-// Data sources:
-//   - Blocklist: ippolicy.IPPrefixSet loads the configured repository files.
-//   - GeoIP: geoip.GeoIPDB downloads and atomically publishes City + ASN.
+// Source failures are returned (joined) rather than swallowed; a caller may
+// log them and continue degraded, or exit. Exactly one KindEmail field is
+// required; Prepare returns ErrNoEmailField otherwise. Prepare resolves
+// GeoIPDir and the ListenAddr default on the struct for the caller to read.
 //
-// Background refreshes run at RefreshInterval (default 47min). The server
-// starts serving immediately; /healthz returns 503 until both blocklist and
-// GeoIP are loaded (when configured).
-//
-// To shut down, cancel ctx or send SIGINT/SIGTERM — Run waits up to 10s for
-// in-flight requests to drain.
-func (fm *FormMailer) Run(ctx context.Context) error {
+// After Prepare, use the FormMailer as the contact handler and Healthz for
+// readiness. Close cancels background revalidation and stops sources Prepare
+// created; sources passed in via Blacklist/Geo are left to the caller.
+func (fm *FormMailer) Prepare(ctx context.Context) error {
 	// Set defaults.
 	if fm.ListenAddr == "" {
 		fm.ListenAddr = ":3081"
@@ -372,233 +332,140 @@ func (fm *FormMailer) Run(ctx context.Context) error {
 		fm.CacheDir = filepath.Join(home, ".cache")
 	}
 
-	// Blocklist is a repository-backed IPPrefixSet.
-	var blocklistSet *ippolicy.IPPrefixSet
-	if fm.BlocklistRepo != "" {
-		var err error
-		blocklistSet, err = ippolicy.NewIPPrefixSet(ctx, fm.BlocklistRepo, filepath.Join(fm.CacheDir, "bitwire-it"), fm.BlocklistPaths, fm.RefreshInterval)
-		if err != nil {
-			log().Error("blocklist init failed", "err", err)
-			blocklistSet = nil
-		}
-	}
-
-	// GeoIP directory. Archives live here; formmailer either downloads them
-	// (when a GeoIP.conf is present) or polls pre-existing ones (an external
-	// geoip-update job owns the downloads).
-	geoDir := filepath.Join(fm.CacheDir, "maxmind")
-	if fm.GeoIPDir != "" {
-		geoDir = fm.GeoIPDir
-	}
-
-	// dirPopulated reports whether dir holds any entries. Used to pick the
-	// poll mode when no GeoIP.conf is present.
-	dirPopulated := func(dir string) bool {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return false
-		}
-		return len(entries) > 0
-	}
-
-	// Decide GeoIP mode from what's on disk. A present GeoIP.conf selects
-	// download mode (formmailer owns the geoip-update loop via
-	// geoip.GeoIPDB); otherwise, if the archive dir is already populated,
-	// poll it (external job owns downloads). Either way the view loader
-	// extracts the archives in memory. The refresh interval is the
-	// cache layer's job; freshness gating is httpcache's
-	// (Cacher.MaxAge == fresh-days).
-	confExists := fm.GeoIPConfPath != ""
-	if confExists {
-		if _, err := os.Stat(fm.GeoIPConfPath); err != nil {
-			confExists = false
-			log().Warn("geoip conf not found; falling back to poll mode", "conf", fm.GeoIPConfPath)
-		}
-	}
-	if !confExists {
-		for _, p := range geoip.DefaultConfPaths() {
-			if _, err := os.Stat(p); err == nil {
-				fm.GeoIPConfPath = p
-				confExists = true
-				break
-			}
-		}
-	}
-
-	var geoDB *geoip.GeoIPDB
-	geoMode := "disabled"
-	switch {
-	case confExists:
-		geoMode = "download"
-		var ferr error
-		geoDB, ferr = geoip.NewGeoIPDB(fm.GeoIPConfPath)
-		if ferr != nil {
-			log().Error("geoip init failed", "err", ferr)
-		} else {
-			geoDB.Dir = geoDir
-			geoDB.BaseURL = fm.GeoIPBaseURL
-			geoDB.FreshDays = fm.GeoIPFreshDays
-		}
-	case dirPopulated(geoDir):
-		geoMode = "poll"
-		geoDB = geoip.NewLocalGeoIPDB(geoDir)
-	}
-
-	// Keep the shared cache instances used by ServeHTTP in sync with Run.
-	fm.blocklistSet = blocklistSet
-	fm.geoDB = geoDB
-
-	// Signal channels for readiness.
-	fm.blocklistReady = make(chan struct{})
-	fm.geoReady = make(chan struct{})
-
-	// Context for background goroutines.
-	fm.ctx, fm.cancel = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-
-	// Initial load.
-	if blocklistSet != nil {
-		fmt.Fprint(os.Stderr, "Syncing blocklist ... ")
-		t := time.Now()
-		if _, err := blocklistSet.Load(fm.ctx, true); err != nil {
-			fmt.Fprintln(os.Stderr)
-			log().Error("blocklist sync failed", "err", err)
-		} else {
-			sz := 0
-			if v := blocklistSet.Current(); v != nil {
-				sz = v.Size()
-			}
-			fmt.Fprintf(os.Stderr, "%s (entries=%d)\n",
-				time.Since(t).Round(time.Millisecond), sz)
-			close(fm.blocklistReady)
-		}
-	}
-
-	if geoDB != nil {
-		fmt.Fprint(os.Stderr, "Loading geoip ... ")
-		t := time.Now()
-		if _, err := geoDB.Load(fm.ctx, true); err != nil {
-			fmt.Fprintln(os.Stderr)
-			log().Error("geoip load failed", "err", err)
-		} else {
-			fmt.Fprintf(os.Stderr, "%s\n", time.Since(t).Round(time.Millisecond))
-			close(fm.geoReady)
-		}
-	}
-
-	// Sources are revalidated lazily by requests. There are no package-owned
-	// ticker goroutines; fetchers provide their own timestamp/cache gates.
-
-	// Build the handler.
-	mux := http.NewServeMux()
-
-	// Form handler.
-	emailFormName := ""
-	for _, f := range fm.Fields {
+	// Validate the field layout once, up front.
+	fm.limiters = make(map[string]*limiterEntry)
+	fm.emailIdx = -1
+	for i, f := range fm.Fields {
 		if f.Kind == KindEmail {
-			emailFormName = f.FormName
-			break
+			if fm.emailIdx >= 0 {
+				return ErrNoEmailField
+			}
+			fm.emailIdx = i
 		}
 	}
-	contact := fm.handler(emailFormName)
-	mux.Handle("POST /contact", contact)
-	mux.Handle("POST /contact/", contact)
-
-	// Healthz endpoint.
-	mux.HandleFunc("GET /healthz", fm.healthz(blocklistSet, geoDB))
-
-	// Root.
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprintln(w, "formmailer server running. POST form data to /contact")
-	})
-
-	// Server.
-	fm.server = &http.Server{
-		Addr:    fm.ListenAddr,
-		Handler: mux,
-		BaseContext: func(_ net.Listener) context.Context {
-			return fm.ctx
-		},
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    1 << 16, // 64KB
+	if fm.emailIdx < 0 {
+		return ErrNoEmailField
 	}
 
-	fmt.Printf("formmailer listening on http://%s\n", fm.ListenAddr)
-	fmt.Printf("Forwarding submissions from %s → %s via %s\n",
-		fm.SMTPFrom, strings.Join(fm.SMTPTo, ","), fm.SMTPHost)
-	fmt.Printf("Rate limit: ~%d req/min per IP (burst %d)\n",
-		maxRate(fm.RPM), maxBurst(fm.Burst))
-	if fm.BlocklistRepo != "" {
-		fmt.Println("Blocklist: enabled")
-	}
-	if geoDB != nil {
-		switch geoMode {
-		case "download":
-			fmt.Printf("GeoIP: download mode (conf=%s, dir=%s)\n", fm.GeoIPConfPath, geoDir)
-		case "poll":
-			fmt.Printf("GeoIP: poll mode (dir=%s)\n", geoDir)
-		}
-	}
-	if len(fm.AllowedCountries) > 0 {
-		fmt.Printf("Country gate: %s\n", strings.Join(fm.AllowedCountries, ", "))
-	}
-	fmt.Println("CTRL+C to stop")
+	fm.ctx, fm.cancel = context.WithCancel(ctx)
 
-	// Start server.
-	fm.serverErr = make(chan error, 1)
-	go func() {
-		if err := fm.server.ListenAndServe(); err != nil &&
-			!errors.Is(err, http.ErrServerClosed) {
-			fm.serverErr <- err
-		}
-		close(fm.serverErr)
-	}()
+	var errs []error
 
-	// Wait for shutdown or error.
-	select {
-	case <-fm.ctx.Done():
-		log().Info("shutdown", "err", fm.ctx.Err())
-	case err := <-fm.serverErr:
+	// Blocklist: programmatic source wins; otherwise build from the repo.
+	if fm.Blacklist != nil {
+		fm.blocklistSet = fm.Blacklist
+	} else if fm.BlocklistRepo != "" {
+		blocklistSet, err := ippolicy.NewIPPrefixSet(fm.ctx, fm.BlocklistRepo, filepath.Join(fm.CacheDir, "bitwire-it"), fm.BlocklistPaths, fm.RefreshInterval)
 		if err != nil {
-			return fmt.Errorf("listen: %w", err)
+			errs = append(errs, fmt.Errorf("blocklist: %w", err))
+		} else {
+			fm.blocklistSet = blocklistSet
+			fm.builtBlocklist = true
 		}
 	}
 
-	// Graceful shutdown.
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := fm.server.Shutdown(shutdownCtx); err != nil {
-		log().Warn("shutdown error", "err", err)
+	// GeoIP: programmatic source wins; otherwise pick a mode from disk.
+	// A present GeoIP.conf selects download mode (formmailer owns the
+	// geoip-update loop via geoip.GeoIPDB); otherwise, if the archive dir
+	// is already populated, poll it (an external job owns downloads). The
+	// refresh interval is the cache layer's job; freshness gating is
+	// httpcache's (Cacher.MaxAge == fresh-days).
+	if fm.Geo != nil {
+		fm.geoDB = fm.Geo
+	} else {
+		geoDir := filepath.Join(fm.CacheDir, "maxmind")
+		if fm.GeoIPDir != "" {
+			geoDir = fm.GeoIPDir
+		}
+		fm.GeoIPDir = geoDir
+
+		confExists := fm.GeoIPConfPath != ""
+		if confExists {
+			if _, err := os.Stat(fm.GeoIPConfPath); err != nil {
+				confExists = false
+			}
+		}
+		if !confExists {
+			for _, p := range geoip.DefaultConfPaths() {
+				if _, err := os.Stat(p); err == nil {
+					fm.GeoIPConfPath = p
+					confExists = true
+					break
+				}
+			}
+		}
+
+		switch {
+		case confExists:
+			fm.geoMode = "download"
+			geoDB, ferr := geoip.NewGeoIPDB(fm.GeoIPConfPath)
+			if ferr != nil {
+				errs = append(errs, fmt.Errorf("geoip: %w", ferr))
+			} else {
+				geoDB.Dir = geoDir
+				geoDB.BaseURL = fm.GeoIPBaseURL
+				geoDB.FreshDays = fm.GeoIPFreshDays
+				fm.geoDB = geoDB
+				fm.builtGeo = true
+			}
+		case dirPopulated(geoDir):
+			fm.geoMode = "poll"
+			fm.geoDB = geoip.NewLocalGeoIPDB(geoDir)
+			fm.builtGeo = true
+		default:
+			fm.geoMode = "disabled"
+		}
 	}
 
-	// Stop shared caches.
-	if blocklistSet != nil {
-		blocklistSet.Stop()
+	// First synchronous load so the handler serves real data immediately.
+	if fm.blocklistSet != nil {
+		if _, err := fm.blocklistSet.Load(fm.ctx, true); err != nil {
+			errs = append(errs, fmt.Errorf("blocklist load: %w", err))
+		}
 	}
-	if geoDB != nil {
-		geoDB.Stop()
+	if fm.geoDB != nil {
+		if _, err := fm.geoDB.Load(fm.ctx, true); err != nil {
+			errs = append(errs, fmt.Errorf("geoip load: %w", err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// GeoIPMode returns the GeoIP source mode Prepare selected: "download",
+// "poll", or "disabled". Empty before Prepare.
+func (fm *FormMailer) GeoIPMode() string { return fm.geoMode }
+
+// Close cancels the context given to Prepare and stops the sources Prepare
+// created. Sources passed in via Blacklist/Geo are left to the caller.
+func (fm *FormMailer) Close() error {
+	if fm.cancel != nil {
+		fm.cancel()
+	}
+	if fm.builtBlocklist && fm.blocklistSet != nil {
+		fm.blocklistSet.Stop()
+	}
+	if fm.builtGeo && fm.geoDB != nil {
+		fm.geoDB.Stop()
 	}
 	return nil
 }
 
-// handler returns the form submission handler, optionally wrapping it with
-// the .ru silent-drop trap (legacy spam-trap behavior).
-func (fm *FormMailer) handler(emailFormName string) http.Handler {
-	h := http.Handler(fm)
-	if emailFormName != "" {
-		h = silentDropRU(h, emailFormName, fm.successBody, fm.contentType())
+// dirPopulated reports whether dir holds any entries.
+func dirPopulated(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
 	}
-	return h
+	return len(entries) > 0
 }
 
-// healthz returns a handler that reports cache load status.
-func (fm *FormMailer) healthz(
-	blocklist *ippolicy.IPPrefixSet,
-	geo *geoip.GeoIPDB,
-) func(http.ResponseWriter, *http.Request) {
-	return func(w http.ResponseWriter, r *http.Request) {
+// Healthz returns a handler that reports the load status of the configured
+// sources. It answers 503 until every configured source has loaded.
+func (fm *FormMailer) Healthz() http.Handler {
+	blocklist := fm.blocklistSet
+	geo := fm.geoDB
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		type dsStatus struct {
 			Loaded   bool      `json:"loaded"`
 			Size     int       `json:"size,omitzero"`
@@ -642,17 +509,16 @@ func (fm *FormMailer) healthz(
 			"ready":     ready,
 			"databases": status,
 		})
-	}
+	})
 }
 
 // ServeHTTP implements http.Handler. It validates, rate-limits, and emails
-// contact form submissions. When using Run, the handler is wired internally;
-// when used programmatically, callers wire it into their own mux.
+// contact form submissions. Callers wire it into their own mux at the
+// contact endpoint (e.g. POST /contact).
 func (fm *FormMailer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	fm.once.Do(fm.init)
-	if fm.initErr != nil {
-		log().Error("contact form misconfigured", "err", fm.initErr)
-		http.Error(w, "contact form misconfigured", http.StatusInternalServerError)
+	if fm.ctx == nil {
+		log().Error("contact form not prepared")
+		http.Error(w, "contact form not configured", http.StatusInternalServerError)
 		return
 	}
 
@@ -686,19 +552,9 @@ func (fm *FormMailer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
-	// Use Run-provided views or programmatic views.
-	var blacklist *ippolicy.IPPrefixSet
-	var geo *geoip.GeoIPDB
-	if fm.BlocklistRepo != "" {
-		blacklist = fm.blocklistSet
-	} else {
-		blacklist = fm.Blacklist
-	}
-	if fm.BlocklistRepo != "" || fm.geoDB != nil {
-		geo = fm.geoDB
-	} else {
-		geo = fm.Geo
-	}
+	// Prepare unified the sources into these fields.
+	blacklist := fm.blocklistSet
+	geo := fm.geoDB
 
 	if blacklist != nil {
 		if c := blacklist.Current(); c != nil && c.ContainsAddr(ip) {
@@ -988,39 +844,4 @@ func (fm *FormMailer) clientIP(r *http.Request) string {
 		}
 	}
 	return remote
-}
-
-// silentDropRU returns a handler that silently returns the success body for
-// submissions whose email (emailFormName form input) ends with ".ru" —
-// legacy spam-trap behavior from the original form2mail. All other
-// submissions fall through to h.
-func silentDropRU(h http.Handler, emailFormName string, successBody func() []byte, contentType string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// ParseMultipartForm is safe to call twice; formmailer will see the
-		// already-parsed form. Use a bounded reader to match formmailer's cap.
-		r.Body = http.MaxBytesReader(w, r.Body, 10*1024)
-		if err := r.ParseMultipartForm(10 * 1024); err == nil {
-			email := strings.ToLower(strings.TrimSpace(r.FormValue(emailFormName)))
-			if strings.HasSuffix(email, ".ru") {
-				w.Header().Set("Content-Type", contentType)
-				_, _ = w.Write(successBody())
-				return
-			}
-		}
-		h.ServeHTTP(w, r)
-	})
-}
-
-// maxRate and maxBurst are helpers to avoid zero values in log output.
-func maxRate(r int) int {
-	if r == 0 {
-		return defaultRPM
-	}
-	return r
-}
-func maxBurst(b int) int {
-	if b == 0 {
-		return defaultBurst
-	}
-	return b
 }

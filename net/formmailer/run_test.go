@@ -2,56 +2,36 @@ package formmailer
 
 import (
 	"context"
-	"io"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
 
-// captureStdout runs fn while capturing everything written to os.Stdout,
-// returning the captured text.
-func captureStdout(t *testing.T, fn func()) string {
-	t.Helper()
-	orig := os.Stdout
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("pipe: %v", err)
-	}
-	os.Stdout = w
-	done := make(chan string, 1)
-	go func() {
-		b, _ := io.ReadAll(r)
-		done <- string(b)
-	}()
-	fn()
-	_ = w.Close()
-	os.Stdout = orig
-	return <-done
+// emailField satisfies Prepare's exactly-one-email-field requirement.
+var emailField = []Field{
+	{Label: "Email", FormName: "input_3", Kind: KindEmail},
 }
 
-// runOnce starts a FormMailer with a context that expires quickly so Run
-// returns immediately after selecting and logging its GeoIP mode. It must not
-// require network (BlocklistRepo is empty) and binds an ephemeral port.
-func runOnce(t *testing.T, fm *FormMailer) string {
+// prepareWith prepares fm with a short-lived context. Source load failures
+// are expected here (bogus sources); the assertions are about mode
+// selection and validation, not load success.
+func prepareWith(t *testing.T, fm *FormMailer) {
 	t.Helper()
-	fm.ListenAddr = "127.0.0.1:0"
-	fm.RefreshInterval = time.Minute
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	return captureStdout(t, func() {
-		_ = fm.Run(ctx)
-	})
+	_ = fm.Prepare(ctx)
+	t.Cleanup(func() { _ = fm.Close() })
 }
 
-// TestRunGeoModeSelection sanity-checks the hybrid GeoIP mode selection:
+// TestPrepareGeoModeSelection sanity-checks the hybrid GeoIP mode selection:
 //   - conf present            -> download mode
 //   - conf absent + populated -> poll mode
 //   - conf absent + empty dir -> disabled
-func TestRunGeoModeSelection(t *testing.T) {
+func TestPrepareGeoModeSelection(t *testing.T) {
 	t.Run("download", func(t *testing.T) {
 		dir := t.TempDir()
 		conf := filepath.Join(dir, "GeoIP.conf")
@@ -59,23 +39,25 @@ func TestRunGeoModeSelection(t *testing.T) {
 			"AccountID   123456\nLicenseKey  testkey\nEditionIDs  GeoLite2-City GeoLite2-ASN\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		// 500 server so the owned download loop fails fast; the mode is
-		// selected and logged before serving regardless.
+		// 500 server so the download fails fast; the mode is selected by
+		// Prepare regardless of the load outcome.
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "nope", http.StatusInternalServerError)
 		}))
 		defer srv.Close()
 
-		out := runOnce(t, &FormMailer{
+		fm := &FormMailer{
 			CacheDir:      dir,
 			GeoIPConfPath: conf,
 			GeoIPBaseURL:  srv.URL,
 			SMTPHost:      "localhost:25",
 			SMTPFrom:      "a@example.com",
 			SMTPTo:        []string{"b@example.com"},
-		})
-		if !strings.Contains(out, "GeoIP: download mode") {
-			t.Fatalf("missing download mode line; stdout:\n%s", out)
+			Fields:        emailField,
+		}
+		prepareWith(t, fm)
+		if got := fm.GeoIPMode(); got != "download" {
+			t.Fatalf("GeoIPMode = %q, want download", got)
 		}
 	})
 
@@ -94,15 +76,17 @@ func TestRunGeoModeSelection(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		out := runOnce(t, &FormMailer{
+		fm := &FormMailer{
 			CacheDir: home,
 			GeoIPDir: archive,
 			SMTPHost: "localhost:25",
 			SMTPFrom: "a@example.com",
 			SMTPTo:   []string{"b@example.com"},
-		})
-		if !strings.Contains(out, "GeoIP: poll mode") {
-			t.Fatalf("missing poll mode line; stdout:\n%s", out)
+			Fields:   emailField,
+		}
+		prepareWith(t, fm)
+		if got := fm.GeoIPMode(); got != "poll" {
+			t.Fatalf("GeoIPMode = %q, want poll", got)
 		}
 	})
 
@@ -114,15 +98,46 @@ func TestRunGeoModeSelection(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		out := runOnce(t, &FormMailer{
+		fm := &FormMailer{
 			CacheDir: home,
 			GeoIPDir: empty,
 			SMTPHost: "localhost:25",
 			SMTPFrom: "a@example.com",
 			SMTPTo:   []string{"b@example.com"},
-		})
-		if strings.Contains(out, "GeoIP:") {
-			t.Fatalf("expected GeoIP disabled; stdout:\n%s", out)
+			Fields:   emailField,
+		}
+		prepareWith(t, fm)
+		if got := fm.GeoIPMode(); got != "disabled" {
+			t.Fatalf("GeoIPMode = %q, want disabled", got)
 		}
 	})
+}
+
+// TestPrepareRequiresEmailField covers the validation Prepare owns now.
+func TestPrepareRequiresEmailField(t *testing.T) {
+	fm := &FormMailer{SMTPHost: "localhost:25"}
+	if err := fm.Prepare(t.Context()); !errors.Is(err, ErrNoEmailField) {
+		t.Fatalf("no email field: err = %v, want ErrNoEmailField", err)
+	}
+
+	two := &FormMailer{
+		SMTPHost: "localhost:25",
+		Fields: []Field{
+			{Label: "Email", FormName: "input_3", Kind: KindEmail},
+			{Label: "Also", FormName: "input_4", Kind: KindEmail},
+		},
+	}
+	if err := two.Prepare(t.Context()); !errors.Is(err, ErrNoEmailField) {
+		t.Fatalf("two email fields: err = %v, want ErrNoEmailField", err)
+	}
+}
+
+// TestServeHTTPRequiresPrepare covers the not-prepared guard.
+func TestServeHTTPRequiresPrepare(t *testing.T) {
+	fm := &FormMailer{}
+	rec := httptest.NewRecorder()
+	fm.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/contact", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
 }
