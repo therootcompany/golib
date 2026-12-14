@@ -80,16 +80,18 @@ type Cacher struct {
 	Header         http.Header   // headers sent on every request
 
 	sf          singleflight.Group
-	cacheMeta   // embedded: etag/lastMod persisted to sidecar
+	meta        Metadata
 	lastChecked time.Time
 	metaLoaded  bool
 	client      *http.Client // set by New/NewWith; reuses connections across Update calls
 }
 
-// cacheMeta is the sidecar format persisted alongside the downloaded file.
-type cacheMeta struct {
+// Metadata is the sidecar format persisted alongside the downloaded file;
+// Update returns a snapshot of it.
+type Metadata struct {
 	ETag        string     `json:"etag,omitempty"`
 	LastMod     string     `json:"last_modified,omitempty"`
+	ContentType string     `json:"content_type,omitempty"`
 	LastChecked *time.Time `json:"last_checked,omitempty"`
 	LastFailure *time.Time `json:"last_failure,omitempty"`
 	RetryAt     *time.Time `json:"retry_at,omitempty"`
@@ -166,7 +168,7 @@ func (c *Cacher) safeURL() string {
 	return u.String()
 }
 
-// loadMeta reads etag/lastMod from the sidecar file. A missing sidecar is
+// loadMeta reads the validation metadata from the sidecar file. A missing sidecar is
 // not an error (just means a full download next time); read or parse errors
 // propagate so the caller can decide whether to abort or proceed.
 func (c *Cacher) loadMeta() error {
@@ -177,15 +179,15 @@ func (c *Cacher) loadMeta() error {
 		}
 		return err
 	}
-	if err := json.Unmarshal(data, &c.cacheMeta); err != nil {
+	if err := json.Unmarshal(data, &c.meta); err != nil {
 		return fmt.Errorf("parse %s: %w", c.metaPath(), err)
 	}
 	return nil
 }
 
-// saveMeta writes etag/lastMod to the sidecar file atomically.
+// saveMeta writes the validation metadata to the sidecar file atomically.
 func (c *Cacher) saveMeta() error {
-	data, err := json.Marshal(c.cacheMeta)
+	data, err := json.Marshal(c.meta)
 	if err != nil {
 		return err
 	}
@@ -233,23 +235,24 @@ func NewWith(url, path string, client *http.Client) *Cacher {
 //
 // Safe to call concurrently — concurrent callers share a single in-flight
 // fetch (via singleflight) and all receive the same result.
-func (c *Cacher) Update(ctx context.Context) (outcome Outcome, err error) {
+func (c *Cacher) Update(ctx context.Context) (Outcome, Metadata, error) {
 	v, _, _ := c.sf.Do("fetch", func() (any, error) {
 		o, err := c.fetch(ctx)
-		return resultOutcome{o, err}, nil
+		return resultOutcome{o, c.meta, err}, nil
 	})
 	r := v.(resultOutcome)
-	return r.outcome, r.err
+	return r.outcome, r.meta, r.err
 }
 
 // resultOutcome carries the inner fetch result through singleflight.
 type resultOutcome struct {
 	outcome Outcome
+	meta    Metadata
 	err     error
 }
 
 // fetch is the inner serialized work. singleflight ensures only one runs at
-// a time, so the cacheMeta/lastChecked/metaLoaded fields don't need a mutex.
+// a time, so the meta/lastChecked/metaLoaded fields don't need a mutex.
 func (c *Cacher) fetch(ctx context.Context) (outcome Outcome, err error) {
 	// Load sidecar once so conditional GETs and failure backoff work after a
 	// process restart.
@@ -268,8 +271,8 @@ func (c *Cacher) fetch(ctx context.Context) (outcome Outcome, err error) {
 	}
 	// FailureBackoff: persisted failure gate. This prevents a stale file from
 	// causing a tight retry loop against a rate-limited server.
-	if c.RetryAt != nil {
-		if time.Now().Before(*c.RetryAt) {
+	if c.meta.RetryAt != nil {
+		if time.Now().Before(*c.meta.RetryAt) {
 			return OutcomeSkip, nil
 		}
 	} else {
@@ -277,7 +280,7 @@ func (c *Cacher) fetch(ctx context.Context) (outcome Outcome, err error) {
 		if failureBackoff == 0 {
 			failureBackoff = c.MaxAge
 		}
-		if failureBackoff > 0 && c.LastFailure != nil && time.Since(*c.LastFailure) < failureBackoff {
+		if failureBackoff > 0 && c.meta.LastFailure != nil && time.Since(*c.meta.LastFailure) < failureBackoff {
 			return OutcomeSkip, nil
 		}
 	}
@@ -319,10 +322,10 @@ func (c *Cacher) fetch(ctx context.Context) (outcome Outcome, err error) {
 		return OutcomeSkip, err
 	}
 
-	if c.ETag != "" {
-		req.Header.Set("If-None-Match", c.ETag)
-	} else if c.LastMod != "" {
-		req.Header.Set("If-Modified-Since", c.LastMod)
+	if c.meta.ETag != "" {
+		req.Header.Set("If-None-Match", c.meta.ETag)
+	} else if c.meta.LastMod != "" {
+		req.Header.Set("If-Modified-Since", c.meta.LastMod)
 	}
 
 	for k, vs := range c.Header {
@@ -339,9 +342,9 @@ func (c *Cacher) fetch(ctx context.Context) (outcome Outcome, err error) {
 
 	if resp.StatusCode == http.StatusNotModified {
 		now := time.Now()
-		c.LastChecked = &now
-		c.LastFailure = nil
-		c.RetryAt = nil
+		c.meta.LastChecked = &now
+		c.meta.LastFailure = nil
+		c.meta.RetryAt = nil
 		if err := c.saveMeta(); err != nil {
 			return OutcomeSkip, fmt.Errorf("%w for %s: %w", ErrSaveMeta, c.Path, err)
 		}
@@ -372,15 +375,18 @@ func (c *Cacher) fetch(ctx context.Context) (outcome Outcome, err error) {
 	}
 
 	if etag := resp.Header.Get("ETag"); etag != "" {
-		c.ETag = etag
+		c.meta.ETag = etag
 	}
 	if lm := resp.Header.Get("Last-Modified"); lm != "" {
-		c.LastMod = lm
+		c.meta.LastMod = lm
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "" {
+		c.meta.ContentType = ct
 	}
 	now := time.Now()
-	c.LastChecked = &now
-	c.LastFailure = nil
-	c.RetryAt = nil
+	c.meta.LastChecked = &now
+	c.meta.LastFailure = nil
+	c.meta.RetryAt = nil
 	if err := c.saveMeta(); err != nil {
 		return OutcomeUpdated, fmt.Errorf("%w for %s: %w", ErrSaveMeta, c.Path, err)
 	}
@@ -394,8 +400,8 @@ func (c *Cacher) recordFailure(err error, retryAt *time.Time) error {
 		return err
 	}
 	now := time.Now()
-	c.LastFailure = &now
-	c.RetryAt = retryAt
+	c.meta.LastFailure = &now
+	c.meta.RetryAt = retryAt
 	if saveErr := c.saveMeta(); saveErr != nil {
 		return errors.Join(err, fmt.Errorf("%w for %s: %w", ErrSaveMeta, c.Path, saveErr))
 	}

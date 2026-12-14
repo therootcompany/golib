@@ -28,10 +28,11 @@ c.MaxAge = time.Hour       // skip HTTP if file is < 1h old
 // c.FailureBackoff = 30 * time.Minute // defaults to MaxAge
 c.MaxBytes = 50 << 20      // 50 MiB cap
 
-outcome, err := c.Update(ctx)
+outcome, meta, err := c.Update(ctx)
 if err != nil {
     log.Fatalf("fetch: %v", err)
 }
+log.Printf("content type: %s", meta.ContentType)
 switch outcome {
 case httpcache.OutcomeUpdated:
     log.Printf("blocklist refreshed")
