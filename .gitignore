@@ -46,3 +46,8 @@ worktrees.git
 agents/
 LOCAL.md
 /bin/
+
+# local test files
+*.csv
+!example.csv
+!**/fixtures/*.csv
