@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 )
 
 type planRow struct {
@@ -96,14 +97,13 @@ func TestPlannerSyncModeFinalIsSourceOnly(t *testing.T) {
 }
 
 func TestPlannerRejectsDuplicateKeys(t *testing.T) {
+	// current is the source set: duplicate keys are a caller bug.
 	_, err := rowPlanner(UpdateMode).Build(nil, []planRow{{ID: "x"}, {ID: "x"}})
 	if err == nil {
 		t.Fatal("Build accepted duplicate current keys")
 	}
-	_, err = rowPlanner(UpdateMode).Build([]planRow{{ID: "x"}, {ID: "x"}}, nil)
-	if err == nil {
-		t.Fatal("Build accepted duplicate previous keys")
-	}
+	// previous is a version log: duplicate keys fold (last wins) —
+	// see TestPlannerFoldsPreviousVersions.
 }
 
 func TestPlannerRejectsEmptyKey(t *testing.T) {
@@ -376,5 +376,85 @@ func TestRunMergedStoreEmptySourceKeepsDestination(t *testing.T) {
 	}
 	if got := result.Plan.Count(); got != (Counts{}) {
 		t.Fatalf("counts = %#v, want none", got)
+	}
+}
+
+func TestPlannerFoldsPreviousVersions(t *testing.T) {
+	// previous is a version log: duplicate keys fold (last wins)
+	// instead of failing — the plan diffs against the folded state.
+	plan, err := rowPlanner(UpdateMode).Build(
+		[]planRow{{ID: "x", Value: "one"}, {ID: "x", Value: "two"}},
+		[]planRow{{ID: "x", Value: "two"}, {ID: "y", Value: "three"}},
+	)
+	if err != nil {
+		t.Fatalf("Build folded previous with an error: %v", err)
+	}
+	if len(plan.Actions) != 1 || plan.Actions[0].Kind != InsertAction || plan.Actions[0].Key != "y" {
+		t.Fatalf("actions = %+v, want only insert y", plan.Actions)
+	}
+}
+
+func TestPlannerDeletedAtDropsTombstones(t *testing.T) {
+	planner := rowPlanner(SyncMode)
+	planner.DeletedAt = func(row planRow) (bool, time.Time) {
+		return row.Value == "DELETED", time.Time{}
+	}
+	plan, err := planner.Build(
+		[]planRow{{ID: "x", Value: "one"}, {ID: "x", Value: "DELETED"}, {ID: "y", Value: "one"}},
+		[]planRow{{ID: "y", Value: "one"}, {ID: "z", Value: "two"}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// x was tombstoned in previous and is absent from the source:
+	// already gone — no action, and absent from Final.
+	for _, action := range plan.Actions {
+		if action.Key == "x" {
+			t.Fatalf("tombstoned key x produced action %+v", action)
+		}
+	}
+	if len(plan.Actions) != 1 || plan.Actions[0].Kind != InsertAction || plan.Actions[0].Key != "z" {
+		t.Fatalf("actions = %+v, want only insert z", plan.Actions)
+	}
+	for _, row := range plan.Final {
+		if row.ID == "x" {
+			t.Fatal("tombstoned key x survived in Final")
+		}
+	}
+}
+
+func TestPlannerTombstoneSetsDeleteAfter(t *testing.T) {
+	previous := []planRow{{ID: "x", Value: "one"}, {ID: "y", Value: "one"}}
+	current := []planRow{{ID: "y", Value: "one"}}
+
+	// Without a Tombstone function, delete actions carry no After row
+	// (rewrite-store semantics).
+	plan, err := rowPlanner(SyncMode).Build(previous, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Actions) != 1 || plan.Actions[0].Kind != DeleteAction || plan.Actions[0].Key != "x" {
+		t.Fatalf("actions = %+v, want one delete x", plan.Actions)
+	}
+	if plan.Actions[0].After != nil {
+		t.Fatalf("delete without Tombstone got After = %+v", *plan.Actions[0].After)
+	}
+
+	// With one, the tombstone rides in After — an append-only store
+	// appends it.
+	planner := rowPlanner(SyncMode)
+	planner.Tombstone = func(row planRow, _ time.Time) planRow {
+		return planRow{ID: row.ID, Value: "deleted"}
+	}
+	plan, err = planner.Build(previous, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Actions) != 1 || plan.Actions[0].Kind != DeleteAction {
+		t.Fatalf("actions = %+v", plan.Actions)
+	}
+	after := plan.Actions[0].After
+	if after == nil || after.ID != "x" || after.Value != "deleted" {
+		t.Fatalf("delete After = %+v, want tombstone x/deleted", after)
 	}
 }

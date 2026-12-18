@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"sort"
+	"time"
 )
 
 // Mode controls whether a plan may delete destination rows.
@@ -135,9 +136,21 @@ type Planner[T any] struct {
 	Key           func(T) string
 	Equal         func(T, T) bool
 	ChangedFields func(T, T) []string
+	// DeletedAt reports a previous row's deletion state and instant.
+	// Build folds previous with it: rows it reports deleted are
+	// tombstones and drop their keys from the folded state (and from
+	// Final). Nil means previous carries no tombstones.
+	DeletedAt func(T) (bool, time.Time)
+	// Tombstone constructs the DeleteAction.After row for a delete;
+	// nil leaves deletes without one. Its instant is time.Now at build
+	// time — plans are deterministic except for it.
+	Tombstone func(T, time.Time) T
 }
 
-// Build creates a deterministic action plan. Empty or duplicate keys fail.
+// Build creates a deterministic action plan (tombstone instants
+// excepted). current is the source set: empty or duplicate keys fail.
+// previous is a version log: it is folded — last row per key wins —
+// and tombstones (DeletedAt) drop their keys; empty keys fail.
 func (p Planner[T]) Build(previous, current []T) (Plan[T], error) {
 	if len(current) == 0 {
 		return Plan[T]{}, fmt.Errorf("source returned zero rows")
@@ -148,9 +161,9 @@ func (p Planner[T]) Build(previous, current []T) (Plan[T], error) {
 	if p.Equal == nil {
 		return Plan[T]{}, fmt.Errorf("equal function is required")
 	}
-	before, err := indexRows(previous, p.Key)
+	before, err := foldPrevious(previous, p.Key, p.DeletedAt)
 	if err != nil {
-		return Plan[T]{}, fmt.Errorf("index previous rows: %w", err)
+		return Plan[T]{}, fmt.Errorf("fold previous rows: %w", err)
 	}
 	after, err := indexRows(current, p.Key)
 	if err != nil {
@@ -189,7 +202,12 @@ func (p Planner[T]) Build(previous, current []T) (Plan[T], error) {
 			plan.Actions = append(plan.Actions, Action[T]{Kind: InsertAction, Key: key, After: &row})
 		case hadOld && !hasNew && p.Mode == SyncMode:
 			row := oldRow
-			plan.Actions = append(plan.Actions, Action[T]{Kind: DeleteAction, Key: key, Before: &row})
+			action := Action[T]{Kind: DeleteAction, Key: key, Before: &row}
+			if p.Tombstone != nil {
+				tomb := p.Tombstone(row, time.Now())
+				action.After = &tomb
+			}
+			plan.Actions = append(plan.Actions, action)
 		case hadOld && hasNew && !p.Equal(oldRow, newRow):
 			oldCopy, newCopy := oldRow, newRow
 			action := Action[T]{Kind: UpdateAction, Key: key, Before: &oldCopy, After: &newCopy}
@@ -230,6 +248,28 @@ func actionOrder(kind ActionKind) int {
 	default:
 		return 3
 	}
+}
+
+// foldPrevious collapses a version log into current state — the same
+// semantics as csvdb.Fold: last row per key wins, and rows DeletedAt
+// reports deleted drop their keys. Duplicate keys are versions, not
+// errors; empty keys fail.
+func foldPrevious[T any](rows []T, keyFunc func(T) string, deletedAt func(T) (bool, time.Time)) (map[string]T, error) {
+	folded := make(map[string]T, len(rows))
+	for _, row := range rows {
+		key := keyFunc(row)
+		if key == "" {
+			return nil, fmt.Errorf("row has empty key")
+		}
+		if deletedAt != nil {
+			if deleted, _ := deletedAt(row); deleted {
+				delete(folded, key)
+				continue
+			}
+		}
+		folded[key] = row
+	}
+	return folded, nil
 }
 
 func indexRows[T any](rows []T, keyFunc func(T) string) (map[string]T, error) {
