@@ -1,6 +1,6 @@
 // Package csvdb provides a generic CSV/TSV database adapter.
 // Store implements both rowsync.Fetcher and rowsync.Updater over a file
-// in an os.Root directory, with atomic writes and optional normalization.
+// in an os.Root directory, with optional normalization.
 package csvdb
 
 import (
@@ -20,9 +20,11 @@ import (
 	"github.com/jszwec/csvutil"
 )
 
-// errHeaderMismatch signals that the existing file's header doesn't match
-// the encoder's header. Update falls back to a full atomic rewrite.
-var errHeaderMismatch = errors.New("tsv: existing file header does not match encoded header")
+// ErrHeaderMismatch signals that the existing file's header doesn't
+// match the encoder's header. Append paths return it — schema drift
+// is a migration, an explicit rewrite (Vacuum or WriteAll), never
+// incompatible rows appended.
+var ErrHeaderMismatch = errors.New("csvdb: existing file header does not match encoded header")
 
 // Combined fetches from several stores and concatenates their rows, e.g.
 // clients.tsv + redirects.tsv, which share one row type and one target.
@@ -104,7 +106,7 @@ func appendRows[T any](root *os.Root, name, format string, items []T) error {
 		}
 		_ = existing.Close()
 		if !bytes.Equal(existingHeader, encodedHeader) {
-			return errHeaderMismatch
+			return ErrHeaderMismatch
 		}
 		newline := bytes.IndexByte(data, '\n')
 		if newline < 0 || newline+1 >= len(data) {
