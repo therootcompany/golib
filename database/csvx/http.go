@@ -29,8 +29,15 @@ const (
 func ContentType(f Format) string {
 	switch f {
 	case FormatCSV:
-		return "text/csv"
+		// csvx always emits the header row; declare it, since CSV
+		// headers are optional under RFC 4180.
+		return "text/csv; header=present"
 	case FormatTSV:
+		// The IANA registration defines text/tab-separated-values as
+		// `tsv ::= nameline record+`: the first line carries each field's
+		// name and is structural, so the header is inherent and there is
+		// no parameter to declare. See github.com/eBay/tsv-utils for TSV
+		// semantics and its contrast with CSV escaping.
 		return "text/tab-separated-values"
 	case FormatJSONL:
 		return "application/x-ndjson"

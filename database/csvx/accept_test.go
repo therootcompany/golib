@@ -35,3 +35,31 @@ func TestAcceptFormatDirect(t *testing.T) {
 		t.Fatalf("want json, got %q", got)
 	}
 }
+
+func TestContentType(t *testing.T) {
+	for _, tc := range []struct {
+		format Format
+		want   string
+	}{
+		// CSV declares the header row (csvx always writes it; CSV
+		// headers are optional under RFC 4180). TSV is inherently
+		// header-keyed, so it carries no parameter.
+		{FormatCSV, "text/csv; header=present"},
+		{FormatTSV, "text/tab-separated-values"},
+		{FormatJSONL, "application/x-ndjson"},
+		{FormatJSON, "application/json"},
+	} {
+		if got := ContentType(tc.format); got != tc.want {
+			t.Errorf("ContentType(%q) = %q, want %q", tc.format, got, tc.want)
+		}
+	}
+}
+
+// A client that echoes the served Content-Type back as Accept must
+// still resolve: acceptFormat strips the parameter before matching.
+func TestAcceptFormatStripsContentTypeParams(t *testing.T) {
+	got, err := acceptFormat("text/csv; header=present")
+	if err != nil || string(got) != "csv" {
+		t.Errorf("acceptFormat(text/csv; header=present) = %q (err %v), want csv", got, err)
+	}
+}
