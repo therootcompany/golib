@@ -55,14 +55,14 @@ func (d *Date) Scan(value any) error {
 
 func (d Date) MarshalCSV() ([]byte, error) {
 	if !d.Valid {
-		return nil, nil
+		return marshalCSVNull()
 	}
 	return []byte(d.Time.Format(dateFormat)), nil
 }
 
 func (d *Date) UnmarshalCSV(data []byte) error {
 	s := string(data)
-	if s == "" {
+	if isCSVNull(data) {
 		d.Valid = false
 		d.Time = time.Time{}
 		return nil

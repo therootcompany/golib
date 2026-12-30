@@ -44,14 +44,14 @@ func (t *Text) Scan(value any) error {
 
 func (t Text) MarshalCSV() ([]byte, error) {
 	if !t.Valid {
-		return nil, nil
+		return marshalCSVNull()
 	}
 	return []byte(t.String), nil
 }
 
 func (t *Text) UnmarshalCSV(data []byte) error {
 	s := string(data)
-	if s == "" {
+	if isCSVNull(data) {
 		t.Valid = false
 		t.String = ""
 		return nil

@@ -69,14 +69,14 @@ func (u *UUID) Scan(value any) error {
 
 func (u UUID) MarshalCSV() ([]byte, error) {
 	if !u.Valid {
-		return nil, nil
+		return marshalCSVNull()
 	}
 	return []byte(u.String()), nil
 }
 
 func (u *UUID) UnmarshalCSV(data []byte) error {
 	s := string(data)
-	if s == "" {
+	if isCSVNull(data) {
 		u.Valid = false
 		u.Bytes = [16]byte{}
 		return nil

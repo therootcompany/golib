@@ -59,7 +59,7 @@ func (b *Bool) Scan(value any) error {
 
 func (b Bool) MarshalCSV() ([]byte, error) {
 	if !b.Valid {
-		return nil, nil
+		return marshalCSVNull()
 	}
 	return []byte(strconv.FormatBool(b.Bool)), nil
 }

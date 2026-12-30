@@ -32,11 +32,11 @@ func TestUUIDRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MarshalCSV nil: %v", err)
 	}
-	if data != nil {
-		t.Fatalf("expected nil for invalid UUID, got %v", data)
+	if string(data) != `\N` {
+		t.Fatalf("expected \\N for invalid UUID, got %q", data)
 	}
 	var nilU2 UUID
-	if err := nilU2.UnmarshalCSV(nil); err != nil {
+	if err := nilU2.UnmarshalCSV(data); err != nil {
 		t.Fatalf("UnmarshalCSV nil: %v", err)
 	}
 	if nilU2.Valid {
@@ -91,8 +91,8 @@ func TestTextRoundtrip(t *testing.T) {
 	// Nil
 	var nilT Text
 	data, _ = nilT.MarshalCSV()
-	if data != nil {
-		t.Fatalf("expected nil, got %v", data)
+	if string(data) != `\N` {
+		t.Fatalf("expected \\N for invalid Text, got %q", data)
 	}
 
 	// driver.Value
