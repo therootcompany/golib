@@ -54,14 +54,14 @@ func (t *Timestamp) Scan(value any) error {
 
 func (t Timestamp) MarshalCSV() ([]byte, error) {
 	if !t.Valid {
-		return nil, nil
+		return marshalCSVNull()
 	}
 	return []byte(t.Time.Format(time.RFC3339Nano)), nil
 }
 
 func (t *Timestamp) UnmarshalCSV(data []byte) error {
 	s := string(data)
-	if s == "" {
+	if isCSVNull(data) {
 		t.Valid = false
 		t.Time = time.Time{}
 		return nil

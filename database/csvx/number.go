@@ -49,13 +49,13 @@ func (v *Float64) Scan(value any) error {
 
 func (v Float64) MarshalCSV() ([]byte, error) {
 	if !v.Valid {
-		return nil, nil
+		return marshalCSVNull()
 	}
 	return []byte(strconv.FormatFloat(v.Float64, 'g', -1, 64)), nil
 }
 
 func (v *Float64) UnmarshalCSV(data []byte) error {
-	if len(data) == 0 {
+	if isCSVNull(data) {
 		v.Float64, v.Valid = 0, false
 		return nil
 	}
@@ -123,13 +123,13 @@ func (v *Int64) Scan(value any) error {
 
 func (v Int64) MarshalCSV() ([]byte, error) {
 	if !v.Valid {
-		return nil, nil
+		return marshalCSVNull()
 	}
 	return []byte(strconv.FormatInt(v.Int64, 10)), nil
 }
 
 func (v *Int64) UnmarshalCSV(data []byte) error {
-	if len(data) == 0 {
+	if isCSVNull(data) {
 		v.Int64, v.Valid = 0, false
 		return nil
 	}
@@ -205,13 +205,13 @@ func (v *Int32) Scan(value any) error {
 
 func (v Int32) MarshalCSV() ([]byte, error) {
 	if !v.Valid {
-		return nil, nil
+		return marshalCSVNull()
 	}
 	return []byte(strconv.FormatInt(int64(v.Int32), 10)), nil
 }
 
 func (v *Int32) UnmarshalCSV(data []byte) error {
-	if len(data) == 0 {
+	if isCSVNull(data) {
 		v.Int32, v.Valid = 0, false
 		return nil
 	}
@@ -287,13 +287,13 @@ func (v *Int16) Scan(value any) error {
 
 func (v Int16) MarshalCSV() ([]byte, error) {
 	if !v.Valid {
-		return nil, nil
+		return marshalCSVNull()
 	}
 	return []byte(strconv.FormatInt(int64(v.Int16), 10)), nil
 }
 
 func (v *Int16) UnmarshalCSV(data []byte) error {
-	if len(data) == 0 {
+	if isCSVNull(data) {
 		v.Int16, v.Valid = 0, false
 		return nil
 	}

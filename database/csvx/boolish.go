@@ -67,7 +67,7 @@ func (v *BoolishTimestamp) UnmarshalCSV(data []byte) error {
 // conservatively serialized as the current UTC timestamp.
 func (v BoolishTimestamp) MarshalCSV() ([]byte, error) {
 	if !v.Valid {
-		return nil, nil
+		return marshalCSVNull()
 	}
 	if v.Error != nil {
 		return []byte(time.Now().UTC().Format("2006-01-02 15:04:05")), nil
